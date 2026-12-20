@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D Printer Camera Overlay</title>
+<style>
+  :root {
+    --bg: #111318;
+    --surface: #181b22;
+    --surface-2: #20242e;
+    --border: #2a303d;
+    --text: #eef1f6;
+    --muted: #9aa3b2;
+    --primary: #3b82f6;
+    --primary-hover: #2563eb;
+    --ok: #34d399;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 16px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 5px 11px; border-radius: 999px;
+    background: var(--surface); border: 1px solid var(--border);
+    font-size: 12px; color: var(--muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.active { background: var(--ok); }
+  .grid { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; }
+  @media (max-width: 880px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .card h2 { margin: 0 0 12px 0; font-size: 15px; font-weight: 600; }
+  .preview-box {
+    position: relative;
+    background: #090b0e;
+    border-radius: 8px;
+    overflow: hidden;
+    aspect-ratio: 16 / 9;
+    border: 1px solid var(--border);
+  }
+  .preview-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .row-between { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+  .field { display: grid; gap: 5px; margin-bottom: 12px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  .fields-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  input[type="text"], input[type="number"], select {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 13px;
+  }
+  input[type="range"] { width: 100%; }
+  button {
+    padding: 8px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:hover { background: #292f3c; }
+  button.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  button.primary:hover { background: var(--primary-hover); }
+  button.danger { color: #fca5a5; }
+  button.sm { padding: 5px 10px; font-size: 12px; }
+  .url-list { display: grid; gap: 8px; margin-top: 12px; }
+  .url-row {
+    display: grid; grid-template-columns: 58px 1fr auto; gap: 8px; align-items: center;
+    padding: 6px 8px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border);
+  }
+  .url-label { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .url-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .items { display: grid; gap: 10px; }
+  .item-row {
+    display: grid;
+    grid-template-columns: auto 115px 115px 1fr 1fr 95px auto;
+    gap: 8px;
+    align-items: center;
+    padding: 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  @media (max-width: 960px) {
+    .item-row { grid-template-columns: 1fr 1fr; }
+  }
+  .toast { font-size: 12px; color: var(--ok); min-height: 18px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>3D Printer Camera Overlay</h1>
+    <div class="row">
+      <div class="pill"><span id="statusDot" class="dot"></span><span id="statusText">Checking stream...</span></div>
+      <button id="refreshBtn" class="sm">Refresh Preview</button>
+      <button id="resetBtn" class="sm">Reset P1S Defaults</button>
+      <button id="saveBtn" class="primary">Save &amp; Apply</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <div class="row-between" style="margin-bottom:10px;">
+        <h2 style="margin:0;">Live Preview</h2>
+        <span id="toast" class="toast"></span>
+      </div>
+      <div class="preview-box">
+        <img id="previewImg" alt="Live camera preview with overlay">
+      </div>
+      <div class="url-list" id="urlList"></div>
+    </div>
+
+    <div class="card">
+      <h2>Camera &amp; HUD Layout</h2>
+      <div class="field">
+        <label for="cameraSource">Camera Entity or Stream URL</label>
+        <input id="cameraSource" type="text" list="cameraEntities" placeholder="camera.bambu_p1s_camera">
+        <datalist id="cameraEntities"></datalist>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label for="progressBarSide">Vertical Progress Bar</label>
+          <select id="progressBarSide">
+            <option value="right">Right Edge (Default)</option>
+            <option value="left">Left Edge</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="progressEntity">Progress Entity (%)</label>
+          <input id="progressEntity" type="text" list="allEntities" placeholder="sensor.bambu_p1s_print_progress">
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label for="fontSize">Font Size (<span id="fontSizeVal">24</span>px)</label>
+          <input id="fontSize" type="range" min="14" max="44" value="24">
+        </div>
+        <div class="field">
+          <label for="boxOpacity">Backing Opacity (<span id="boxOpacityVal">68</span>%)</label>
+          <input id="boxOpacity" type="range" min="0" max="100" value="68">
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label for="channelName">M3U Channel Name</label>
+          <input id="channelName" type="text" placeholder="3D Printer">
+        </div>
+        <div class="field">
+          <label for="outputFps">Output FPS (P1S native: 1)</label>
+          <input id="outputFps" type="number" min="1" max="30" value="1">
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label for="textStyle">Text Style</label>
+          <select id="textStyle">
+            <option value="outline">Subtitle Outline (Default)</option>
+            <option value="backdrop">Dark Backdrop Box</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="labelOrder">Label Order</label>
+          <select id="labelOrder">
+            <option value="value_first">Value First (Default)</option>
+            <option value="label_first">Label First</option>
+          </select>
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label for="textColor">Text Color</label>
+          <input id="textColor" type="color" value="#ffffff">
+        </div>
+        <div class="field">
+          <label for="outlineColor">Outline Color</label>
+          <input id="outlineColor" type="color" value="#000000">
+        </div>
+      </div>
+      <div class="field">
+        <label for="outlineWidth">Outline Width (<span id="outlineWidthVal">3</span>px)</label>
+        <input id="outlineWidth" type="range" min="0" max="8" value="3">
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label for="progressBarWidth">Progress Bar Width (<span id="progressBarWidthVal">18</span>px)</label>
+          <input id="progressBarWidth" type="range" min="4" max="60" value="18">
+        </div>
+        <div class="field">
+          <label for="progressBarRadius">Progress Bar Corner Radius (<span id="progressBarRadiusVal">5</span>px)</label>
+          <input id="progressBarRadius" type="range" min="0" max="30" value="5">
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label for="progressBarBackdrop">Progress Bar Backdrop</label>
+          <select id="progressBarBackdrop">
+            <option value="false">Off — Outlined (Default)</option>
+            <option value="true">On — Dark Pill</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="progressBackdropRadius">Backdrop Corner Radius (<span id="progressBackdropRadiusVal">9</span>px)</label>
+          <input id="progressBackdropRadius" type="range" min="0" max="34" value="9">
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label for="hideWhenIdle">Hide Progress / Layer / ETA When Idle</label>
+          <select id="hideWhenIdle">
+            <option value="true">On (Default)</option>
+            <option value="false">Off</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="stageEntity">Stage Entity (for Idle Detection)</label>
+          <input id="stageEntity" type="text" list="allEntities" placeholder="sensor.bambu_p1s_current_stage">
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label for="tabularLabels">Label Column Alignment</label>
+          <select id="tabularLabels">
+            <option value="shared">Shared Left/Right Column (Default)</option>
+            <option value="corner">Per-Corner Column</option>
+            <option value="off">Off (Inline)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="hwaccel">Hardware Acceleration</label>
+          <select id="hwaccel">
+            <option value="cpu">CPU — libx264 (Default)</option>
+            <option value="vaapi">VAAPI — Intel/AMD GPU</option>
+            <option value="nvenc">NVENC — NVIDIA GPU</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label for="pollInterval">Telemetry Poll Interval (seconds)</label>
+        <input id="pollInterval" type="number" min="1" max="60" value="5">
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row-between" style="margin-bottom:12px;">
+      <h2 style="margin:0;">Overlay Items</h2>
+      <button id="addItemBtn" class="sm">+ Add Overlay Item</button>
+    </div>
+    <div id="items" class="items"></div>
+    <datalist id="allEntities"></datalist>
+  </div>
+</div>
+
+<script>
+const POSITIONS = [
+  ["top_left", "Top Left"],
+  ["top_center", "Top Center"],
+  ["top_right", "Top Right"],
+  ["bottom_left", "Bottom Left"],
+  ["bottom_center", "Bottom Center"],
+  ["bottom_right", "Bottom Right"],
+];
+const FORMATS = [
+  ["auto", "Auto"],
+  ["temp", "Temp"],
+  ["percent", "Percent"],
+  ["ratio", "Ratio"],
+  ["duration", "Duration"],
+  ["status", "Status"],
+];
+
+let layout = null;
+
+function setToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  if (msg) setTimeout(() => { if (el.textContent === msg) el.textContent = ""; }, 3000);
+}
+
+function refreshPreview() {
+  document.getElementById("previewImg").src = "api/preview.jpg?t=" + Date.now();
+}
+
+function renderUrls(urls) {
+  const list = document.getElementById("urlList");
+  list.innerHTML = "";
+  const entries = [["M3U", urls.m3u], ["HLS", urls.hls], ["MJPEG", urls.mjpeg], ["RTSP", urls.rtsp]];
+  for (const [label, url] of entries) {
+    const row = document.createElement("div");
+    row.className = "url-row";
+    row.innerHTML = '<span class="url-label">' + label + '</span><span class="url-val"></span><button class="sm">Copy</button>';
+    row.querySelector(".url-val").textContent = url;
+    row.querySelector("button").addEventListener("click", () => {
+      navigator.clipboard.writeText(url).then(() => setToast(label + " URL copied"));
+    });
+    list.appendChild(row);
+  }
+}
+
+function renderItems() {
+  const container = document.getElementById("items");
+  container.innerHTML = "";
+  layout.items.forEach((item, idx) => {
+    const row = document.createElement("div");
+    row.className = "item-row";
+
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = item.enabled !== false;
+    chk.title = "Enable item";
+    chk.addEventListener("change", () => { item.enabled = chk.checked; });
+
+    const posSel = document.createElement("select");
+    for (const [val, txt] of POSITIONS) {
+      const o = document.createElement("option");
+      o.value = val; o.textContent = txt;
+      if (item.position === val) o.selected = true;
+      posSel.appendChild(o);
+    }
+    posSel.addEventListener("change", () => { item.position = posSel.value; });
+
+    const lblInp = document.createElement("input");
+    lblInp.type = "text";
+    lblInp.placeholder = "Label (opt)";
+    lblInp.value = item.label || "";
+    lblInp.addEventListener("input", () => { item.label = lblInp.value; });
+
+    const entInp = document.createElement("input");
+    entInp.type = "text";
+    entInp.setAttribute("list", "allEntities");
+    entInp.placeholder = "Entity ID";
+    entInp.value = item.entity || "";
+    entInp.addEventListener("input", () => { item.entity = entInp.value; });
+
+    const tgtInp = document.createElement("input");
+    tgtInp.type = "text";
+    tgtInp.setAttribute("list", "allEntities");
+    tgtInp.placeholder = "Target / Max (opt)";
+    tgtInp.value = item.target_entity || "";
+    tgtInp.addEventListener("input", () => { item.target_entity = tgtInp.value; });
+
+    const fmtSel = document.createElement("select");
+    for (const [val, txt] of FORMATS) {
+      const o = document.createElement("option");
+      o.value = val; o.textContent = txt;
+      if ((item.format || "auto") === val) o.selected = true;
+      fmtSel.appendChild(o);
+    }
+    fmtSel.addEventListener("change", () => { item.format = fmtSel.value; });
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "sm danger";
+    delBtn.textContent = "Remove";
+    delBtn.addEventListener("click", () => {
+      layout.items.splice(idx, 1);
+      renderItems();
+    });
+
+    row.append(chk, posSel, lblInp, entInp, tgtInp, fmtSel, delBtn);
+    container.appendChild(row);
+  });
+}
+
+function populateForm() {
+  document.getElementById("cameraSource").value = layout.camera_source || "";
+  document.getElementById("progressBarSide").value = layout.progress_bar_side || "right";
+  document.getElementById("progressEntity").value = layout.progress_entity || "";
+  document.getElementById("fontSize").value = layout.font_size || 24;
+  document.getElementById("fontSizeVal").textContent = layout.font_size || 24;
+  document.getElementById("boxOpacity").value = layout.box_opacity ?? 68;
+  document.getElementById("boxOpacityVal").textContent = layout.box_opacity ?? 68;
+  document.getElementById("channelName").value = layout.channel_name || "3D Printer";
+  document.getElementById("pollInterval").value = layout.poll_interval || 5;
+  document.getElementById("outputFps").value = layout.output_fps || 1;
+  document.getElementById("textStyle").value = layout.text_style || "outline";
+  document.getElementById("labelOrder").value = layout.label_order || "value_first";
+  document.getElementById("textColor").value = layout.text_color || "#ffffff";
+  document.getElementById("outlineColor").value = layout.outline_color || "#000000";
+  document.getElementById("outlineWidth").value = layout.outline_width ?? 3;
+  document.getElementById("outlineWidthVal").textContent = layout.outline_width ?? 3;
+  document.getElementById("progressBarWidth").value = layout.progress_bar_width ?? 18;
+  document.getElementById("progressBarWidthVal").textContent = layout.progress_bar_width ?? 18;
+  document.getElementById("progressBarRadius").value = layout.progress_bar_radius ?? 5;
+  document.getElementById("progressBarRadiusVal").textContent = layout.progress_bar_radius ?? 5;
+  document.getElementById("progressBackdropRadius").value = layout.progress_backdrop_radius ?? 9;
+  document.getElementById("progressBackdropRadiusVal").textContent = layout.progress_backdrop_radius ?? 9;
+  document.getElementById("progressBarBackdrop").value = (layout.progress_bar_backdrop ?? false) ? "true" : "false";
+  document.getElementById("hideWhenIdle").value = (layout.hide_when_idle ?? true) ? "true" : "false";
+  document.getElementById("stageEntity").value = layout.stage_entity || "";
+  const tl = layout.tabular_labels;
+  document.getElementById("tabularLabels").value = (tl === true ? "shared" : tl === false ? "off" : (tl || "shared"));
+  document.getElementById("hwaccel").value = layout.hwaccel || "cpu";
+  renderItems();
+}
+
+async function loadAll() {
+  const [cfgRes, entRes] = await Promise.all([fetch("api/config"), fetch("api/entities")]);
+  const cfg = await cfgRes.json();
+  layout = cfg.layout;
+  populateForm();
+  renderUrls(cfg.urls);
+  refreshPreview();
+
+  if (entRes.ok) {
+    const { entities } = await entRes.json();
+    const allDl = document.getElementById("allEntities");
+    const camDl = document.getElementById("cameraEntities");
+    allDl.innerHTML = "";
+    camDl.innerHTML = "";
+    for (const e of entities) {
+      const o = document.createElement("option");
+      o.value = e.entity_id;
+      o.label = e.name + " (" + e.state + (e.unit ? " " + e.unit : "") + ")";
+      allDl.appendChild(o);
+      if (e.entity_id.startsWith("camera.")) camDl.appendChild(o.cloneNode(true));
+    }
+  }
+}
+
+async function pollStatus() {
+  try {
+    const r = await fetch("api/status");
+    const st = await r.json();
+    const dot = document.getElementById("statusDot");
+    const txt = document.getElementById("statusText");
+    if (st.active_transcoding) {
+      dot.classList.add("active");
+      txt.textContent = "Transcoding · " + st.consumers + " viewer" + (st.consumers === 1 ? "" : "s");
+    } else {
+      dot.classList.remove("active");
+      txt.textContent = "Idle · 0 transcoders";
+    }
+  } catch {}
+}
+
+document.getElementById("fontSize").addEventListener("input", (e) => {
+  document.getElementById("fontSizeVal").textContent = e.target.value;
+});
+document.getElementById("boxOpacity").addEventListener("input", (e) => {
+  document.getElementById("boxOpacityVal").textContent = e.target.value;
+});
+for (const id of ["progressBarWidth", "progressBarRadius", "progressBackdropRadius"]) {
+  document.getElementById(id).addEventListener("input", (e) => {
+    document.getElementById(id + "Val").textContent = e.target.value;
+  });
+}
+document.getElementById("outlineWidth").addEventListener("input", (e) => {
+  document.getElementById("outlineWidthVal").textContent = e.target.value;
+});
+document.getElementById("refreshBtn").addEventListener("click", refreshPreview);
+document.getElementById("addItemBtn").addEventListener("click", () => {
+  layout.items.push({ id: "item_" + Date.now(), enabled: true, position: "top_left", label: "", entity: "", target_entity: "", format: "auto" });
+  renderItems();
+});
+document.getElementById("saveBtn").addEventListener("click", async () => {
+  layout.camera_source = document.getElementById("cameraSource").value.trim();
+  layout.progress_bar_side = document.getElementById("progressBarSide").value;
+  layout.progress_entity = document.getElementById("progressEntity").value.trim();
+  layout.font_size = parseInt(document.getElementById("fontSize").value, 10);
+  layout.box_opacity = parseInt(document.getElementById("boxOpacity").value, 10);
+  layout.channel_name = document.getElementById("channelName").value.trim();
+  layout.poll_interval = parseInt(document.getElementById("pollInterval").value, 10) || 5;
+  layout.output_fps = parseInt(document.getElementById("outputFps").value, 10) || 1;
+  layout.text_style = document.getElementById("textStyle").value;
+  layout.label_order = document.getElementById("labelOrder").value;
+  layout.text_color = document.getElementById("textColor").value;
+  layout.outline_color = document.getElementById("outlineColor").value;
+  layout.outline_width = parseInt(document.getElementById("outlineWidth").value, 10);
+  layout.progress_bar_width = parseInt(document.getElementById("progressBarWidth").value, 10);
+  layout.progress_bar_radius = parseInt(document.getElementById("progressBarRadius").value, 10);
+  layout.progress_backdrop_radius = parseInt(document.getElementById("progressBackdropRadius").value, 10);
+  layout.progress_bar_backdrop = document.getElementById("progressBarBackdrop").value === "true";
+  layout.hide_when_idle = document.getElementById("hideWhenIdle").value === "true";
+  layout.stage_entity = document.getElementById("stageEntity").value.trim();
+  layout.tabular_labels = document.getElementById("tabularLabels").value;
+  layout.hwaccel = document.getElementById("hwaccel").value;
+  const r = await fetch("api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(layout) });
+  if (r.ok) {
+    setToast("Saved & applied live");
+    refreshPreview();
+  } else {
+    setToast("Save failed");
+  }
+});
+document.getElementById("resetBtn").addEventListener("click", async () => {
+  const r = await fetch("api/reset", { method: "POST" });
+  if (r.ok) {
+    const data = await r.json();
+    layout = data.layout;
+    populateForm();
+    setToast("Reset to P1S defaults");
+    refreshPreview();
+  }
+});
+
+loadAll();
+pollStatus();
+setInterval(pollStatus, 4000);
+</script>
+</body>
+</html>

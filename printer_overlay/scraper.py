@@ -1,0 +1,907 @@
+#!/usr/bin/env python3
+"""Telemetry scraper, Pillow RGBA multi-zone HUD renderer, M3U server, and Ingress UI backend."""
+
+import io
+import json
+import os
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from PIL import Image, ImageDraw, ImageFont
+
+OPTIONS_PATH = "/data/options.json"
+LAYOUT_PATH = "/data/layout.json"
+INDEX_PATH = "/app/index.html"
+OVERLAY_PNG_PATH = "/tmp/overlay.png"
+SUPERVISOR_API = "http://supervisor/core/api/states"
+HTTP_PORT = 8098
+CANVAS_W = 1280
+CANVAS_H = 720
+SLOTS = ("top_left", "top_center", "top_right", "bottom_left", "bottom_center", "bottom_right")
+IDLE_STAGES = {
+    "", "idle", "finish", "finished", "complete", "completed",
+    "offline", "unavailable", "unknown", "none", "standby", "ready", "off",
+}
+IDLE_HIDDEN_IDS = {"layer", "eta"}
+IDLE_HIDDEN_LABELS = {"layer", "eta", "remaining", "time left", "progress"}
+
+FONT_BOLD_PATH = "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"
+FONT_REG_PATH = "/usr/share/fonts/dejavu/DejaVuSans.ttf"
+
+state_lock = threading.Lock()
+render_cond = threading.Condition(state_lock)
+latest_state = {
+    "png": b"",
+    "slots": {s: "" for s in SLOTS},
+    "progress_pct": None,
+    "updated_at": 0.0,
+    "version": 0,
+}
+
+
+def load_options():
+    try:
+        with open(OPTIONS_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def default_layout_from_options(opts):
+    items = []
+    if opts.get("nozzle_temp_entity"):
+        items.append({
+            "id": "nozzle",
+            "enabled": True,
+            "position": "top_left",
+            "label": "Nozzle",
+            "entity": opts.get("nozzle_temp_entity", "sensor.bambu_p1s_nozzle_temperature"),
+            "target_entity": opts.get("nozzle_target_entity", "sensor.bambu_p1s_nozzle_target_temperature") or "",
+            "format": "temp",
+        })
+    if opts.get("bed_temp_entity"):
+        items.append({
+            "id": "bed",
+            "enabled": True,
+            "position": "top_left",
+            "label": "Bed",
+            "entity": opts.get("bed_temp_entity", "sensor.bambu_p1s_bed_temperature"),
+            "target_entity": opts.get("bed_target_entity", "sensor.bambu_p1s_bed_target_temperature") or "",
+            "format": "temp",
+        })
+    if opts.get("remaining_time_entity"):
+        items.append({
+            "id": "eta",
+            "enabled": True,
+            "position": "bottom_left",
+            "label": "ETA",
+            "entity": opts.get("remaining_time_entity", "sensor.bambu_p1s_remaining_time"),
+            "target_entity": "",
+            "format": "duration",
+        })
+    if opts.get("layer_entity"):
+        items.append({
+            "id": "layer",
+            "enabled": True,
+            "position": "bottom_left",
+            "label": "Layer",
+            "entity": opts.get("layer_entity", "sensor.bambu_p1s_current_layer"),
+            "target_entity": opts.get("total_layers_entity", "sensor.bambu_p1s_total_layer_count") or "",
+            "format": "ratio",
+        })
+    if opts.get("status_entity"):
+        items.append({
+            "id": "status",
+            "enabled": True,
+            "position": "bottom_right",
+            "label": "",
+            "entity": opts.get("status_entity", "sensor.bambu_p1s_current_stage"),
+            "target_entity": "",
+            "format": "status",
+        })
+    return {
+        "camera_source": opts.get("camera_source", "camera.bambu_p1s_camera"),
+        "stream_name": opts.get("stream_name", "printer_overlay"),
+        "channel_name": opts.get("channel_name", "3D Printer"),
+        "public_host": (opts.get("public_host") or "").strip(),
+        "poll_interval": int(opts.get("poll_interval", 5)),
+        "output_fps": int(opts.get("output_fps", 2)),
+        "font_size": int(opts.get("font_size", 24)),
+        "box_opacity": int(opts.get("box_opacity", 68)),
+        "progress_bar_side": opts.get("progress_bar_side", "right"),
+        "progress_bar_backdrop": bool(opts.get("progress_bar_backdrop", False)),
+        "progress_entity": opts.get("progress_entity", "sensor.bambu_p1s_print_progress"),
+        "stage_entity": opts.get("stage_entity", opts.get("status_entity", "sensor.bambu_p1s_current_stage")),
+        "hide_when_idle": bool(opts.get("hide_when_idle", True)),
+        "text_style": opts.get("text_style", "outline"),
+        "text_color": opts.get("text_color", "#FFFFFF"),
+        "outline_color": opts.get("outline_color", "#000000"),
+        "outline_width": int(opts.get("outline_width", 3)),
+        "label_order": opts.get("label_order", "value_first"),
+        "tabular_labels": normalize_tabular_mode(opts.get("tabular_labels", "shared")),
+        "hwaccel": str(opts.get("hwaccel", "cpu")).strip().lower(),
+        "progress_bar_width": int(opts.get("progress_bar_width", 18)),
+        "progress_bar_radius": int(opts.get("progress_bar_radius", 5)),
+        "progress_backdrop_radius": int(opts.get("progress_backdrop_radius", 9)),
+        "items": items,
+    }
+
+
+def normalize_tabular_mode(val):
+    if isinstance(val, bool):
+        return "shared" if val else "off"
+    v = str(val or "shared").strip().lower()
+    if v in ("shared", "corner", "off"):
+        return v
+    if v in ("true", "1", "on", "yes"):
+        return "shared"
+    if v in ("false", "0", "no"):
+        return "off"
+    return "shared"
+
+
+def resolve_stage_entity(layout):
+    ent = (layout.get("stage_entity") or "").strip()
+    if ent:
+        return ent
+    for it in layout.get("items", []):
+        if it.get("id") == "status" or it.get("format") == "status":
+            e = (it.get("entity") or "").strip()
+            if e:
+                return e
+    return ""
+
+
+def parse_hex_color(value, default):
+    v = str(value or "").strip().lstrip("#")
+    if len(v) == 3:
+        v = "".join(c * 2 for c in v)
+    try:
+        if len(v) != 6:
+            raise ValueError
+        return tuple(int(v[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        v = default.lstrip("#")
+        return tuple(int(v[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def load_layout():
+    opts = load_options()
+    if os.path.exists(LAYOUT_PATH):
+        try:
+            with open(LAYOUT_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and "items" in data:
+                # Keep stream_name synced with options.json (go2rtc reads options.json)
+                data["stream_name"] = opts.get("stream_name", data.get("stream_name", "printer_overlay"))
+                return data
+        except Exception:
+            pass
+    layout = default_layout_from_options(opts)
+    save_layout(layout)
+    return layout
+
+
+def save_layout(layout):
+    tmp = LAYOUT_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(layout, f, indent=2)
+    os.replace(tmp, LAYOUT_PATH)
+
+
+def fetch_entity(entity_id, token):
+    if not entity_id:
+        return None
+    req = urllib.request.Request(
+        f"{SUPERVISOR_API}/{entity_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            val = data.get("state")
+            if val in (None, "", "unknown", "unavailable"):
+                return None
+            unit = (data.get("attributes") or {}).get("unit_of_measurement", "")
+            return str(val).strip(), str(unit).strip()
+    except Exception:
+        return None
+
+
+def fetch_all_entities(token):
+    req = urllib.request.Request(SUPERVISOR_API, headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        states = json.loads(resp.read().decode("utf-8"))
+    out = []
+    for s in states:
+        eid = s.get("entity_id", "")
+        if not eid.startswith(("sensor.", "binary_sensor.", "camera.", "number.", "switch.", "select.")):
+            continue
+        attrs = s.get("attributes") or {}
+        out.append({
+            "entity_id": eid,
+            "name": attrs.get("friendly_name", eid),
+            "state": s.get("state", ""),
+            "unit": attrs.get("unit_of_measurement", ""),
+        })
+    out.sort(key=lambda x: x["entity_id"])
+    return out
+
+
+def fetch_camera_snapshot(camera_source, token):
+    headers = {"Authorization": f"Bearer {token}"}
+    if "://" in camera_source:
+        req = urllib.request.Request(camera_source)
+        with urllib.request.urlopen(req, timeout=6) as r:
+            return r.read()
+    # Try Core directly via access_token, fallback to Supervisor proxy
+    try:
+        req = urllib.request.Request("http://supervisor/core/info", headers=headers)
+        with urllib.request.urlopen(req, timeout=3) as r:
+            info = json.loads(r.read().decode("utf-8")).get("data") or {}
+        port = int(info.get("port") or 8123)
+        scheme = "https" if info.get("ssl") else "http"
+        req2 = urllib.request.Request(f"{SUPERVISOR_API}/{camera_source}", headers=headers)
+        with urllib.request.urlopen(req2, timeout=3) as r:
+            st = json.loads(r.read().decode("utf-8"))
+        tok = (st.get("attributes") or {}).get("access_token")
+        if tok:
+            with urllib.request.urlopen(f"{scheme}://homeassistant:{port}/api/camera_proxy/{camera_source}?token={tok}", timeout=5) as r:
+                return r.read()
+    except Exception:
+        pass
+    req = urllib.request.Request(f"http://supervisor/core/api/camera_proxy/{camera_source}", headers=headers)
+    with urllib.request.urlopen(req, timeout=6) as r:
+        return r.read()
+
+
+def fmt_num(raw):
+    try:
+        num = float(raw)
+        if abs(num - round(num)) < 0.05:
+            return str(int(round(num)))
+        return f"{num:.1f}"
+    except ValueError:
+        return raw
+
+
+def format_duration(raw, unit):
+    try:
+        val = float(raw)
+    except ValueError:
+        return raw
+    u = unit.lower()
+    if u in ("h", "hr", "hrs", "hour", "hours"):
+        mins = int(round(val * 60))
+    elif u in ("s", "sec", "secs", "second", "seconds"):
+        mins = int(round(val / 60))
+    else:
+        mins = int(round(val))
+    if mins <= 0:
+        return "0m"
+    h, m = divmod(mins, 60)
+    if h > 0:
+        return f"{h}h {m:02d}m"
+    return f"{m}m"
+
+
+def format_item_value(item, token):
+    cur = fetch_entity(item.get("entity"), token)
+    tgt = fetch_entity(item.get("target_entity"), token) if item.get("target_entity") else None
+    fmt = item.get("format", "auto")
+
+    if cur is None:
+        return "--"
+
+    raw, unit = cur
+    if fmt == "temp":
+        u = unit or "°C"
+        c_s = fmt_num(raw)
+        if tgt is not None:
+            return f"{c_s}/{fmt_num(tgt[0])}{u}"
+        return f"{c_s}{u}"
+    if fmt == "percent":
+        return f"{fmt_num(raw)}%"
+    if fmt == "ratio":
+        c_s = fmt_num(raw)
+        if tgt is not None:
+            return f"{c_s}/{fmt_num(tgt[0])}"
+        return c_s
+    if fmt == "duration":
+        return format_duration(raw, unit)
+    if fmt == "status":
+        return raw.replace("_", " ").strip().title()
+    # auto
+    if unit in ("°C", "°F", "C", "F"):
+        c_s = fmt_num(raw)
+        return f"{c_s}/{fmt_num(tgt[0])}{unit}" if tgt else f"{c_s}{unit}"
+    if unit == "%":
+        return f"{fmt_num(raw)}%"
+    val_s = fmt_num(raw) if raw.replace(".", "", 1).replace("-", "", 1).isdigit() else raw.replace("_", " ").title()
+    if tgt is not None:
+        return f"{val_s}/{fmt_num(tgt[0])}{(' ' + unit) if unit else ''}"
+    return f"{val_s}{(' ' + unit) if unit else ''}"
+
+
+def get_font(path, size):
+    try:
+        return ImageFont.truetype(path, size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def render_overlay(layout, token):
+    font_size = max(12, min(48, int(layout.get("font_size", 24))))
+    box_opacity = max(0, min(100, int(layout.get("box_opacity", 68))))
+    box_alpha = int(round(box_opacity * 2.55))
+    bar_side = layout.get("progress_bar_side", "right")
+    if bar_side not in ("right", "left", "off"):
+        bar_side = "right"
+    bar_backdrop = bool(layout.get("progress_bar_backdrop", False))
+    hide_when_idle = bool(layout.get("hide_when_idle", True))
+
+    # Fetch progress percentage
+    prog_pct = None
+    if bar_side != "off" and layout.get("progress_entity"):
+        p_tup = fetch_entity(layout.get("progress_entity"), token)
+        if p_tup is not None:
+            try:
+                prog_pct = max(0.0, min(100.0, float(p_tup[0])))
+            except ValueError:
+                prog_pct = None
+
+    # Fetch stage entity for hide_when_idle
+    stage_entity = resolve_stage_entity(layout)
+    stage_raw = ""
+    if stage_entity:
+        st_tup = fetch_entity(stage_entity, token)
+        if st_tup is not None:
+            stage_raw = str(st_tup[0] or "").strip()
+    stage_norm = stage_raw.lower()
+    is_idle = False
+    if hide_when_idle:
+        if stage_entity:
+            if stage_norm in IDLE_STAGES:
+                is_idle = True
+        elif prog_pct is None or prog_pct <= 0:
+            is_idle = True
+
+    show_bar = (bar_side != "off") and (not is_idle)
+
+    # Group enabled items by slot
+    slot_lines = {s: [] for s in SLOTS}
+    for item in layout.get("items", []):
+        if not item.get("enabled", True):
+            continue
+        pos = item.get("position", "top_right")
+        if pos not in slot_lines:
+            continue
+        item_id = str(item.get("id") or "").strip().lower()
+        label = (item.get("label") or "").strip()
+        if is_idle and (item_id in IDLE_HIDDEN_IDS or label.lower() in IDLE_HIDDEN_LABELS):
+            continue
+        val_str = format_item_value(item, token)
+        slot_lines[pos].append((item_id, label, val_str))
+
+    # bottom_left: ETA on the top line, Layer on the bottom line (Layer sits on the bottom edge).
+    bl = slot_lines["bottom_left"]
+    eta_rows = [r for r in bl if r[0] == "eta"]
+    layer_rows = [r for r in bl if r[0] == "layer"]
+    if eta_rows and layer_rows:
+        first_idx = min(bl.index(eta_rows[0]), bl.index(layer_rows[0]))
+        rest = [r for r in bl if r[0] not in ("eta", "layer")]
+        slot_lines["bottom_left"] = rest[:first_idx] + eta_rows + layer_rows + rest[first_idx:]
+    slot_lines = {k: [(lbl, val) for _, lbl, val in v] for k, v in slot_lines.items()}
+
+    # Atomically write per-slot textfiles
+    slot_texts = {}
+    for s in SLOTS:
+        txt = "\n".join(f"{lbl}: {val}" if lbl else val for lbl, val in slot_lines[s])
+        slot_texts[s] = txt
+        tmp = f"/tmp/overlay_{s}.txt.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(txt)
+        os.replace(tmp, f"/tmp/overlay_{s}.txt")
+
+    # Render 1280x720 RGBA HUD canvas
+    img = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    font_val = get_font(FONT_BOLD_PATH, font_size)
+    font_lbl = get_font(FONT_REG_PATH, max(12, int(round(font_size * 0.86))))
+    font_pct = get_font(FONT_BOLD_PATH, max(14, int(round(font_size * 0.82))))
+
+    text_style = layout.get("text_style", "outline")
+    if text_style not in ("outline", "backdrop"):
+        text_style = "outline"
+    tabular_mode = normalize_tabular_mode(layout.get("tabular_labels", "shared"))
+    label_order = layout.get("label_order", "value_first")
+    if label_order not in ("value_first", "label_first"):
+        label_order = "value_first"
+    try:
+        outline_width = max(0, min(8, int(layout.get("outline_width", 3))))
+    except (TypeError, ValueError):
+        outline_width = 3
+    text_rgb = parse_hex_color(layout.get("text_color"), "#FFFFFF")
+    outline_rgb = parse_hex_color(layout.get("outline_color"), "#000000")
+
+    bg_fill = (14, 17, 23, box_alpha)
+    border_col = (255, 255, 255, min(55, box_alpha))
+    if text_style == "outline":
+        lbl_col = text_rgb + (255,)
+        val_col = text_rgb + (255,)
+        stroke_kw = {"stroke_width": outline_width, "stroke_fill": outline_rgb + (255,)}
+    else:
+        lbl_col = (203, 213, 225, 235)
+        val_col = (255, 255, 255, 255)
+        stroke_kw = {}
+
+    margin_x = 20
+    margin_y = 18
+    bar_clearance = 68
+
+    left_margin = margin_x + (bar_clearance if (show_bar and bar_side == "left") else 0)
+    right_margin = margin_x + (bar_clearance if (show_bar and bar_side == "right") else 0)
+
+    # 1. Draw vertical progress bar (right or left)
+    if show_bar:
+        ref = draw.textbbox((0, 0), "100%", font=font_pct)
+        ref_w = ref[2] - ref[0]
+        text_pad = 3
+        pill_w = ref_w + 2 * text_pad
+        try:
+            bar_w = max(4, min(pill_w - 8, int(layout.get("progress_bar_width", 18))))
+        except (TypeError, ValueError):
+            bar_w = 18
+        try:
+            bar_radius = max(0, min(bar_w / 2, float(layout.get("progress_bar_radius", 5))))
+        except (TypeError, ValueError):
+            bar_radius = 5
+        try:
+            pill_radius = max(0, min(pill_w // 2, int(layout.get("progress_backdrop_radius", 9))))
+        except (TypeError, ValueError):
+            pill_radius = 9
+        bar_margin = (pill_w - bar_w) / 2
+        edge_inset = 10
+
+        if bar_side == "right":
+            px1 = CANVAS_W - edge_inset
+            px0 = px1 - pill_w
+        else:
+            px0 = edge_inset
+            px1 = px0 + pill_w
+        cx = (px0 + px1) / 2
+
+        clearance = int(round(edge_inset + pill_w + 12))
+        if bar_side == "right":
+            right_margin = max(right_margin, clearance)
+        else:
+            left_margin = max(left_margin, clearance)
+
+        pct_text = f"{int(round(prog_pct))}%" if prog_pct is not None else "--%"
+        pb = draw.textbbox((0, 0), pct_text, font=font_pct)
+        ph = pb[3] - pb[1]
+
+        py0 = 18
+        bar_top = py0 + pb[1] + ph + 14
+        bar_bot = CANVAS_H - 24 - (bar_margin if bar_backdrop else 4)
+        bar_h = bar_bot - bar_top
+        py1 = bar_bot + bar_margin
+
+        bx0 = cx - bar_w / 2
+        bx1 = cx + bar_w / 2
+
+        if bar_backdrop:
+            draw.rounded_rectangle([px0, py0, px1, py1], radius=pill_radius, fill=bg_fill, outline=border_col, width=1)
+            draw.text((cx, py0 + 10 - pb[1]), pct_text, font=font_pct, fill=val_col, anchor="mt")
+            draw.rounded_rectangle([bx0, bar_top, bx1, bar_bot], radius=bar_radius, fill=(255, 255, 255, 36))
+            if prog_pct is not None and prog_pct > 0:
+                fill_h = max(bar_w, int(round(bar_h * (prog_pct / 100.0))))
+                fy0 = max(bar_top, bar_bot - fill_h)
+                fill_col = (52, 211, 153, 245) if prog_pct < 100 else (96, 165, 250, 245)
+                draw.rounded_rectangle([bx0, fy0, bx1, bar_bot], radius=bar_radius, fill=fill_col)
+        else:
+            # Outline style: no tall backdrop box; crisp black outline on % text and bar track
+            pct_stroke_w = max(2, outline_width) if text_style == "outline" else 2
+            pct_stroke = {"stroke_width": pct_stroke_w, "stroke_fill": outline_rgb + (255,)}
+            draw.text((cx, py0 + 10 - pb[1]), pct_text, font=font_pct, fill=text_rgb + (255,), anchor="mt", **pct_stroke)
+            # Dark translucent track
+            draw.rounded_rectangle([bx0, bar_top, bx1, bar_bot], radius=bar_radius, fill=(0, 0, 0, 120))
+            # Active fill inside track
+            if prog_pct is not None and prog_pct > 0:
+                fill_h = max(bar_w, int(round(bar_h * (prog_pct / 100.0))))
+                fy0 = max(bar_top, bar_bot - fill_h)
+                fill_col = (52, 211, 153, 245) if prog_pct < 100 else (96, 165, 250, 245)
+                draw.rounded_rectangle([bx0 + 1, fy0 + 1, bx1 - 1, bar_bot - 1], radius=max(1, bar_radius - 1), fill=fill_col)
+            # Crisp 2px outer black border on top so edges stay razor-sharp
+            draw.rounded_rectangle([bx0, bar_top, bx1, bar_bot], radius=bar_radius, fill=None, outline=outline_rgb + (235,), width=2)
+
+    # 2. Measure all non-empty slots first (needed for shared label column mode)
+    pad_x = 16
+    pad_y = 10
+    line_gap = max(6, int(round(font_size * 0.3)))
+    lbl_gap = 10
+
+    slot_measured = {}
+    for slot in SLOTS:
+        lines = slot_lines[slot]
+        if not lines:
+            continue
+        measured = []
+        max_w = 0
+        total_h = 0
+        for idx, (lbl, val) in enumerate(lines):
+            vb = draw.textbbox((0, 0), val, font=font_val)
+            vw, vh = vb[2] - vb[0], vb[3] - vb[1]
+            if lbl:
+                lb = draw.textbbox((0, 0), lbl, font=font_lbl)
+                lw, lh = lb[2] - lb[0], lb[3] - lb[1]
+                row_w = lw + lbl_gap + vw
+                row_h = max(lh, vh)
+            else:
+                lw, lh = 0, 0
+                row_w = vw
+                row_h = vh
+            measured.append((lbl, val, lw, lh, vw, vh, row_w, row_h))
+            max_w = max(max_w, row_w)
+            total_h += row_h + (line_gap if idx > 0 else 0)
+        slot_measured[slot] = (measured, max_w, total_h)
+
+    # Compute shared value-column widths per side for tabular_mode == "shared"
+    shared_vw = {"left": 0, "right": 0, "center": 0}
+    shared_lw = {"left": 0, "right": 0, "center": 0}
+    shared_labeled_count = {"left": 0, "right": 0, "center": 0}
+    for slot, (measured, _, _) in slot_measured.items():
+        side = "left" if slot.endswith("_left") else ("right" if slot.endswith("_right") else "center")
+        for m in measured:
+            if m[0]:
+                shared_labeled_count[side] += 1
+                shared_vw[side] = max(shared_vw[side], m[4])
+                shared_lw[side] = max(shared_lw[side], m[2])
+
+    # 3. Draw non-empty corner / center slots
+    for slot in SLOTS:
+        if slot not in slot_measured:
+            continue
+        measured, max_w, total_h = slot_measured[slot]
+        side = "left" if slot.endswith("_left") else ("right" if slot.endswith("_right") else "center")
+        slot_labeled = sum(1 for m in measured if m[0])
+
+        use_shared = (tabular_mode == "shared" and label_order == "value_first" and shared_labeled_count[side] > 1 and slot_labeled > 0)
+        use_corner = (tabular_mode == "corner" and label_order == "value_first" and slot_labeled > 1)
+
+        if use_shared:
+            col_vw = shared_vw[side]
+            col_lw = max(m[2] for m in measured if m[0])
+            tab_w = col_vw + lbl_gap + col_lw
+            max_w = max(max_w, tab_w)
+        elif use_corner:
+            col_vw = max(m[4] for m in measured if m[0])
+            col_lw = max(m[2] for m in measured if m[0])
+            tab_w = col_vw + lbl_gap + col_lw
+            max_w = max(max_w, tab_w)
+        else:
+            col_vw = 0
+            tab_w = 0
+
+        box_w = max_w + pad_x * 2
+        box_h = total_h + pad_y * 2
+
+        if slot.endswith("_left"):
+            x0 = left_margin
+        elif slot.endswith("_right"):
+            x0 = CANVAS_W - right_margin - box_w
+        else:
+            x0 = (CANVAS_W - box_w) // 2
+
+        if slot.startswith("top_"):
+            y0 = margin_y
+        else:
+            y0 = CANVAS_H - margin_y - box_h
+
+        if text_style == "backdrop":
+            draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h], radius=10, fill=bg_fill, outline=border_col, width=1)
+
+        cy = y0 + pad_y
+        for lbl, val, lw, lh, vw, vh, row_w, row_h in measured:
+            if slot.endswith("_right"):
+                rx = x0 + box_w - pad_x - row_w
+            elif slot.endswith("_center"):
+                rx = x0 + (box_w - row_w) // 2
+            else:
+                rx = x0 + pad_x
+
+            if lbl and label_order == "value_first" and (use_shared or use_corner):
+                if slot.endswith("_right"):
+                    vx = x0 + box_w - pad_x - tab_w
+                elif slot.endswith("_center"):
+                    vx = x0 + (box_w - tab_w) // 2
+                else:
+                    vx = x0 + pad_x
+                draw.text((vx, cy + (row_h - vh) // 2), val, font=font_val, fill=val_col, **stroke_kw)
+                draw.text((vx + col_vw + lbl_gap, cy + (row_h - lh) // 2), lbl, font=font_lbl, fill=lbl_col, **stroke_kw)
+            elif lbl and label_order == "value_first":
+                draw.text((rx, cy + (row_h - vh) // 2), val, font=font_val, fill=val_col, **stroke_kw)
+                draw.text((rx + vw + lbl_gap, cy + (row_h - lh) // 2), lbl, font=font_lbl, fill=lbl_col, **stroke_kw)
+            elif lbl:
+                draw.text((rx, cy + (row_h - lh) // 2), lbl, font=font_lbl, fill=lbl_col, **stroke_kw)
+                draw.text((rx + lw + lbl_gap, cy + (row_h - vh) // 2), val, font=font_val, fill=val_col, **stroke_kw)
+            else:
+                draw.text((rx, cy + (row_h - vh) // 2), val, font=font_val, fill=val_col, **stroke_kw)
+            cy += row_h + line_gap
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", compress_level=1)
+    png_bytes = buf.getvalue()
+
+    tmp_png = OVERLAY_PNG_PATH + ".tmp"
+    with open(tmp_png, "wb") as f:
+        f.write(png_bytes)
+    os.replace(tmp_png, OVERLAY_PNG_PATH)
+
+    with render_cond:
+        latest_state["png"] = png_bytes
+        latest_state["slots"] = slot_texts
+        latest_state["progress_pct"] = prog_pct
+        latest_state["is_idle"] = is_idle
+        latest_state["stage"] = stage_raw
+        latest_state["updated_at"] = time.time()
+        latest_state["version"] += 1
+        render_cond.notify_all()
+
+    return slot_texts, prog_pct
+
+
+def poll_loop(token):
+    while True:
+        layout = load_layout()
+        interval = max(1, int(layout.get("poll_interval", 5)))
+        try:
+            render_overlay(layout, token)
+        except Exception as e:
+            print(f"[scraper] poll error: {e}", file=sys.stderr, flush=True)
+        time.sleep(interval)
+
+
+def get_go2rtc_streams():
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:1988/api/streams", timeout=2) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return {}
+
+
+class Handler(BaseHTTPRequestHandler):
+    token = ""
+
+    def send_bytes(self, code, content_type, data, extra_headers=None):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_json(self, code, obj):
+        self.send_bytes(code, "application/json; charset=utf-8", json.dumps(obj).encode("utf-8"))
+
+    def resolve_host(self, layout):
+        configured = (layout.get("public_host") or "").strip()
+        if configured:
+            return configured
+        req_host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "127.0.0.1"
+        return req_host.split(",")[0].strip().split(":")[0]
+
+    def do_GET(self):
+        raw_path = self.path
+        path, _, query = raw_path.partition("?")
+
+        if path in ("/", "/index.html"):
+            with open(INDEX_PATH, "rb") as f:
+                self.send_bytes(200, "text/html; charset=utf-8", f.read())
+            return
+
+        if path in ("/printer.m3u", "/playlist.m3u"):
+            layout = load_layout()
+            host = self.resolve_host(layout)
+            stream_name = layout.get("stream_name", "printer_overlay")
+            channel_name = layout.get("channel_name", "3D Printer")
+            if "format=mjpeg" in query:
+                stream_url = f"http://{host}:1988/api/stream.mjpeg?src={stream_name}"
+            else:
+                stream_url = f"http://{host}:1988/api/stream.m3u8?src={stream_name}"
+            body = (
+                "#EXTM3U\n"
+                f'#EXTINF:-1 tvg-id="printer" tvg-name="{channel_name}" group-title="Cameras",{channel_name}\n'
+                f"{stream_url}\n"
+            ).encode("utf-8")
+            self.send_bytes(200, "audio/x-mpegurl; charset=utf-8", body)
+            return
+
+        if path == "/overlay.png":
+            with state_lock:
+                data = latest_state["png"]
+            self.send_bytes(200, "image/png", data)
+            return
+
+        if path == "/overlay.pngpipe":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                # Send 2 frames immediately so ffmpeg image2pipe finishes probing in <50ms
+                with state_lock:
+                    init_data = latest_state["png"]
+                if init_data:
+                    self.wfile.write(init_data)
+                    self.wfile.write(init_data)
+                    self.wfile.flush()
+                while True:
+                    with render_cond:
+                        render_cond.wait(timeout=1.0)
+                    with state_lock:
+                        data = latest_state["png"]
+                    if data:
+                        self.wfile.write(data)
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+
+        if path == "/api/config":
+            layout = load_layout()
+            host = self.resolve_host(layout)
+            stream_name = layout.get("stream_name", "printer_overlay")
+            self.send_json(200, {
+                "layout": layout,
+                "urls": {
+                    "m3u": f"http://{host}:8098/printer.m3u",
+                    "hls": f"http://{host}:1988/api/stream.m3u8?src={stream_name}",
+                    "mjpeg": f"http://{host}:1988/api/stream.mjpeg?src={stream_name}",
+                    "rtsp": f"rtsp://{host}:8558/{stream_name}",
+                },
+            })
+            return
+
+        if path == "/api/entities":
+            try:
+                self.send_json(200, {"entities": fetch_all_entities(self.token)})
+            except Exception as e:
+                self.send_json(502, {"error": str(e)})
+            return
+
+        if path in ("/api/status", "/health"):
+            streams = get_go2rtc_streams()
+            layout = load_layout()
+            sname = layout.get("stream_name", "printer_overlay")
+            sinfo = streams.get(sname) or {}
+            consumers = sinfo.get("consumers") or []
+            producers = sinfo.get("producers") or []
+            active_transcoding = any(bool(p.get("medias")) for p in producers)
+            with state_lock:
+                payload = {
+                    "updated_at": latest_state["updated_at"],
+                    "progress_pct": latest_state["progress_pct"],
+                    "slots": latest_state["slots"],
+                    "active_transcoding": active_transcoding,
+                    "consumers": len(consumers),
+                    "is_idle": latest_state.get("is_idle", False),
+                    "stage": latest_state.get("stage", ""),
+                }
+            self.send_json(200, payload)
+            return
+
+        if path == "/api/preview.jpg":
+            layout = load_layout()
+            try:
+                raw_bytes = fetch_camera_snapshot(layout.get("camera_source", "camera.bambu_p1s_camera"), self.token)
+                base = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+                with state_lock:
+                    ov_bytes = latest_state["png"]
+                if ov_bytes:
+                    ov = Image.open(io.BytesIO(ov_bytes)).convert("RGBA")
+                    if ov.size != base.size:
+                        ov = ov.resize(base.size, Image.Resampling.LANCZOS)
+                    base = Image.alpha_composite(base, ov)
+                out = io.BytesIO()
+                base.convert("RGB").save(out, format="JPEG", quality=88)
+                self.send_bytes(200, "image/jpeg", out.getvalue())
+            except Exception as e:
+                self.send_json(502, {"error": str(e)})
+            return
+
+        self.send_error(404)
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length > 0 else b"{}"
+
+        if path == "/api/config":
+            try:
+                incoming = json.loads(body.decode("utf-8"))
+                current = load_layout()
+                # Merge safely
+                for k in ("camera_source", "channel_name", "public_host", "progress_bar_side", "progress_entity", "stage_entity"):
+                    if k in incoming:
+                        current[k] = str(incoming[k]).strip()
+                for k in ("poll_interval", "output_fps", "font_size", "box_opacity"):
+                    if k in incoming:
+                        current[k] = int(incoming[k])
+                for k in ("progress_bar_backdrop", "hide_when_idle"):
+                    if k in incoming:
+                        current[k] = bool(incoming[k])
+                if "tabular_labels" in incoming:
+                    current["tabular_labels"] = normalize_tabular_mode(incoming["tabular_labels"])
+                if incoming.get("hwaccel") in ("cpu", "vaapi", "nvenc"):
+                    current["hwaccel"] = incoming["hwaccel"]
+                for k, lo, hi in (("progress_bar_width", 4, 80), ("progress_bar_radius", 0, 40), ("progress_backdrop_radius", 0, 40)):
+                    if k in incoming:
+                        current[k] = max(lo, min(hi, int(incoming[k])))
+                if "outline_width" in incoming:
+                    current["outline_width"] = max(0, min(8, int(incoming["outline_width"])))
+                if incoming.get("text_style") in ("outline", "backdrop"):
+                    current["text_style"] = incoming["text_style"]
+                if incoming.get("label_order") in ("value_first", "label_first"):
+                    current["label_order"] = incoming["label_order"]
+                for k in ("text_color", "outline_color"):
+                    if k in incoming:
+                        current[k] = str(incoming[k]).strip()
+                if "items" in incoming and isinstance(incoming["items"], list):
+                    clean_items = []
+                    for i, it in enumerate(incoming["items"]):
+                        pos = it.get("position", "top_right")
+                        if pos not in SLOTS:
+                            pos = "top_right"
+                        clean_items.append({
+                            "id": str(it.get("id") or f"item_{i}"),
+                            "enabled": bool(it.get("enabled", True)),
+                            "position": pos,
+                            "label": str(it.get("label") or "").strip(),
+                            "entity": str(it.get("entity") or "").strip(),
+                            "target_entity": str(it.get("target_entity") or "").strip(),
+                            "format": str(it.get("format") or "auto").strip(),
+                        })
+                    current["items"] = clean_items
+                save_layout(current)
+                render_overlay(current, self.token)
+                self.send_json(200, {"ok": True, "layout": current})
+            except Exception as e:
+                self.send_json(400, {"error": str(e)})
+            return
+
+        if path == "/api/reset":
+            opts = load_options()
+            layout = default_layout_from_options(opts)
+            save_layout(layout)
+            render_overlay(layout, self.token)
+            self.send_json(200, {"ok": True, "layout": layout})
+            return
+
+        self.send_error(404)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def main():
+    token = os.environ.get("SUPERVISOR_TOKEN", "")
+    Handler.token = token
+    layout = load_layout()
+    slots, pct = render_overlay(layout, token)
+    print(f"[scraper] initial overlay rendered (progress={pct}%, bar={layout.get('progress_bar_side')})", flush=True)
+
+    threading.Thread(target=poll_loop, args=(token,), daemon=True).start()
+    server = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
+    print(f"[scraper] serving Ingress UI, M3U, and PNG pipe on :{HTTP_PORT}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

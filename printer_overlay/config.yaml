@@ -1,0 +1,87 @@
+name: "3D Printer Camera Overlay"
+version: "0.3.0"
+slug: "printer_overlay"
+description: "Home Assistant App: on-demand go2rtc relay with customizable multi-position telemetry overlays, vertical progress bar, Ingress UI, and M3U playlist for TVs"
+arch:
+  - amd64
+  - aarch64
+init: false
+homeassistant_api: true
+hassio_api: true
+video: true
+ingress: true
+ingress_port: 8098
+panel_icon: "mdi:printer-3d"
+panel_title: "Printer Overlay"
+ports:
+  1988/tcp: 1988
+  8558/tcp: 8558
+  8098/tcp: 8098
+ports_description:
+  1988/tcp: "go2rtc HTTP API / HLS / MP4 / MJPEG"
+  8558/tcp: "go2rtc RTSP stream"
+  8098/tcp: "Ingress UI, M3U playlist, and status endpoint"
+options:
+  camera_source: "camera.bambu_p1s_camera"
+  bed_temp_entity: "sensor.bambu_p1s_bed_temperature"
+  bed_target_entity: "sensor.bambu_p1s_bed_target_temperature"
+  nozzle_temp_entity: "sensor.bambu_p1s_nozzle_temperature"
+  nozzle_target_entity: "sensor.bambu_p1s_nozzle_target_temperature"
+  progress_entity: "sensor.bambu_p1s_print_progress"
+  status_entity: "sensor.bambu_p1s_current_stage"
+  stage_entity: "sensor.bambu_p1s_current_stage"
+  layer_entity: "sensor.bambu_p1s_current_layer"
+  total_layers_entity: "sensor.bambu_p1s_total_layer_count"
+  remaining_time_entity: "sensor.bambu_p1s_remaining_time"
+  progress_bar_side: "right"
+  progress_bar_backdrop: false
+  progress_bar_width: 18
+  progress_bar_radius: 5
+  progress_backdrop_radius: 9
+  hide_when_idle: true
+  text_style: "outline"
+  text_color: "#FFFFFF"
+  outline_color: "#000000"
+  outline_width: 3
+  label_order: "value_first"
+  tabular_labels: "shared"
+  hwaccel: "cpu"
+  poll_interval: 5
+  output_fps: 2
+  stream_name: "printer_overlay"
+  channel_name: "3D Printer"
+  font_size: 24
+  box_opacity: 68
+  public_host: ""
+schema:
+  camera_source: str
+  bed_temp_entity: str
+  bed_target_entity: str?
+  nozzle_temp_entity: str
+  nozzle_target_entity: str?
+  progress_entity: str
+  status_entity: str?
+  stage_entity: str?
+  layer_entity: str?
+  total_layers_entity: str?
+  remaining_time_entity: str?
+  progress_bar_side: "list(right|left|off)"
+  progress_bar_backdrop: bool
+  progress_bar_width: "int(4,60)"
+  progress_bar_radius: "int(0,30)"
+  progress_backdrop_radius: "int(0,34)"
+  hide_when_idle: bool
+  text_style: "list(outline|backdrop)"
+  text_color: str
+  outline_color: str
+  outline_width: "int(0,8)"
+  label_order: "list(value_first|label_first)"
+  tabular_labels: "list(shared|corner|off)"
+  hwaccel: "list(cpu|vaapi|nvenc)"
+  poll_interval: "int(1,60)"
+  output_fps: "int(1,30)"
+  stream_name: str
+  channel_name: str
+  font_size: "int(12,48)"
+  box_opacity: "int(0,100)"
+  public_host: str?
