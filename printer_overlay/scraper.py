@@ -7,7 +7,9 @@ import os
 import sys
 import threading
 import time
+import socket
 import urllib.request
+from urllib.parse import urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from PIL import Image, ImageDraw, ImageFont
 
@@ -673,6 +675,92 @@ def get_go2rtc_streams():
         return {}
 
 
+def host_only(value):
+    """Hostname from a bare host, host:port, or URL; any port is dropped. IPv6 is bracketed."""
+    value = (value or "").strip()
+    if not value:
+        return ""
+    if "://" not in value:
+        if value.count(":") > 1 and not value.startswith("["):
+            return f"[{value.split('/')[0]}]"  # bare IPv6
+        # Give urlparse a scheme so "host:8123" is not read as scheme "host".
+        value = "//" + value
+    try:
+        host = urlparse(value).hostname or ""
+    except ValueError:
+        return ""
+    return f"[{host}]" if ":" in host else host
+
+
+def supervisor_get(path, token):
+    req = urllib.request.Request(
+        f"http://supervisor/{path}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    if isinstance(data, dict) and isinstance(data.get("data"), dict):
+        return data["data"]
+    return data if isinstance(data, dict) else {}
+
+
+_local_host_cache = {"host": "", "expires": 0.0}
+_local_host_lock = threading.Lock()
+LOCAL_HOST_TTL = 300
+
+
+def discover_local_host(token):
+    """HA Local network host: internal_url, else reverse DNS of the LAN IPv4, else the LAN IPv4."""
+    try:
+        host = host_only(supervisor_get("core/api/config", token).get("internal_url") or "")
+        if host:
+            return host
+    except Exception:
+        pass
+
+    ipv4 = ""
+    try:
+        interfaces = supervisor_get("network/info", token).get("interfaces") or []
+        chosen = next((i for i in interfaces if i.get("primary")), None) or next(
+            (i for i in interfaces if i.get("connected")), None
+        )
+        addresses = ((chosen or {}).get("ipv4") or {}).get("address") or []
+        if addresses:
+            ipv4 = addresses[0].split("/")[0]
+    except Exception:
+        pass
+
+    if ipv4:
+        # PTR gives the LAN DNS name (hostname + local search domain) without hardcoding either.
+        try:
+            name = socket.gethostbyaddr(ipv4)[0].rstrip(".")
+            if name and name != ipv4:
+                return host_only(name)
+        except Exception:
+            pass
+        return ipv4
+
+    try:
+        hostname = (supervisor_get("host/info", token).get("hostname") or "").strip()
+        if hostname:
+            return hostname
+    except Exception:
+        pass
+    return ""
+
+
+def local_host(token):
+    now = time.time()
+    with _local_host_lock:
+        if _local_host_cache["host"] and now < _local_host_cache["expires"]:
+            return _local_host_cache["host"]
+    host = discover_local_host(token)
+    if host:
+        with _local_host_lock:
+            _local_host_cache.update(host=host, expires=now + LOCAL_HOST_TTL)
+    return host
+
+
 class Handler(BaseHTTPRequestHandler):
     token = ""
 
@@ -691,11 +779,26 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(code, "application/json; charset=utf-8", json.dumps(obj).encode("utf-8"))
 
     def resolve_host(self, layout):
-        configured = (layout.get("public_host") or "").strip()
+        # Explicit public_host wins; otherwise HA's Local network host.
+        configured = host_only(layout.get("public_host"))
         if configured:
             return configured
+        discovered = local_host(self.token)
+        if discovered:
+            return discovered
+        # Last resort: the host the client used (Ingress UI falls back to window.location too).
         req_host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "127.0.0.1"
-        return req_host.split(",")[0].strip().split(":")[0]
+        return host_only(req_host.split(",")[0]) or "127.0.0.1"
+
+    def stream_urls(self, layout):
+        host = self.resolve_host(layout)
+        stream_name = layout.get("stream_name", "printer_overlay")
+        return host, {
+            "m3u": f"http://{host}:8098/printer.m3u",
+            "hls": f"http://{host}:1988/api/stream.m3u8?src={stream_name}",
+            "mjpeg": f"http://{host}:1988/api/stream.mjpeg?src={stream_name}",
+            "rtsp": f"rtsp://{host}:8558/{stream_name}",
+        }
 
     def do_GET(self):
         raw_path = self.path
@@ -756,17 +859,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/config":
             layout = load_layout()
-            host = self.resolve_host(layout)
-            stream_name = layout.get("stream_name", "printer_overlay")
-            self.send_json(200, {
-                "layout": layout,
-                "urls": {
-                    "m3u": f"http://{host}:8098/printer.m3u",
-                    "hls": f"http://{host}:1988/api/stream.m3u8?src={stream_name}",
-                    "mjpeg": f"http://{host}:1988/api/stream.mjpeg?src={stream_name}",
-                    "rtsp": f"rtsp://{host}:8558/{stream_name}",
-                },
-            })
+            host, urls = self.stream_urls(layout)
+            self.send_json(200, {"layout": layout, "stream_host": host, "urls": urls})
             return
 
         if path == "/api/entities":
@@ -794,6 +888,9 @@ class Handler(BaseHTTPRequestHandler):
                     "is_idle": latest_state.get("is_idle", False),
                     "stage": latest_state.get("stage", ""),
                 }
+            host, urls = self.stream_urls(layout)
+            payload["stream_host"] = host
+            payload["urls"] = urls
             self.send_json(200, payload)
             return
 

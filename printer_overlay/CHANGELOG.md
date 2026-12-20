@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Stream and playlist URLs default to Home Assistant's Local network host; `public_host` overrides. Ports in either are ignored.
+
 ## 0.3.1
 
 - Shortened UI labels, `config.yaml` descriptions, and docs.

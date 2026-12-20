@@ -41,7 +41,7 @@ Home Assistant App that draws 3D printer telemetry and a vertical progress bar o
 | `channel_name` | `3D Printer` | Name in the M3U playlist |
 | `font_size` | `24` | px |
 | `box_opacity` | `68` | % |
-| `public_host` | `""` | Host used in playlist URLs |
+| `public_host` | `""` | Host override for stream URLs (port ignored) |
 
 Overlay items and slots can also be edited in the Web UI.
 
@@ -53,6 +53,8 @@ Overlay items and slots can also be edited in the Web UI.
 | HLS | `http://<home-assistant>:1988/api/stream.m3u8?src=printer_overlay` |
 | MJPEG | `http://<home-assistant>:1988/api/stream.mjpeg?src=printer_overlay` |
 | RTSP | `rtsp://<home-assistant>:8558/printer_overlay` |
+
+Stream URLs default to Home Assistant's Local network URL, falling back to the host's LAN address; set `public_host` to override.
 
 ## License
 
