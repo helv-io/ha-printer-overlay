@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Telemetry scraper, Pillow RGBA multi-zone HUD renderer, M3U server, and Ingress UI backend."""
 
+import copy
 import io
 import json
 import os
@@ -28,6 +29,9 @@ IDLE_STAGES = {
 }
 IDLE_HIDDEN_IDS = {"layer", "eta"}
 IDLE_HIDDEN_LABELS = {"layer", "eta", "remaining", "time left", "progress"}
+BAR_POSITIONS = ("right", "left", "top", "bottom", "off")
+LABEL_POSITIONS = ("end", "middle", "start", "follow", "off")
+DEFAULT_BAR_RGB = (52, 211, 153)
 
 FONT_BOLD_PATH = "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"
 FONT_REG_PATH = "/usr/share/fonts/dejavu/DejaVuSans.ttf"
@@ -114,6 +118,8 @@ def default_layout_from_options(opts):
         "box_opacity": int(opts.get("box_opacity", 68)),
         "progress_bar_side": opts.get("progress_bar_side", "right"),
         "progress_bar_backdrop": bool(opts.get("progress_bar_backdrop", False)),
+        "progress_label_position": opts.get("progress_label_position", "end"),
+        "progress_bar_color": opts.get("progress_bar_color", "#34D399"),
         "progress_entity": opts.get("progress_entity", "sensor.bambu_p1s_print_progress"),
         "stage_entity": opts.get("stage_entity", opts.get("status_entity", "sensor.bambu_p1s_current_stage")),
         "hide_when_idle": bool(opts.get("hide_when_idle", True)),
@@ -334,14 +340,30 @@ def get_font(path, size):
         return ImageFont.load_default()
 
 
-def render_overlay(layout, token):
+def fill_color(bar_rgb, prog_pct):
+    if prog_pct is not None and prog_pct >= 100 and tuple(bar_rgb) == DEFAULT_BAR_RGB:
+        return (96, 165, 250, 245)
+    return tuple(bar_rgb) + (245,)
+
+
+def clamp(v, lo, hi):
+    if lo > hi:
+        return (lo + hi) / 2
+    return max(lo, min(hi, v))
+
+
+def render_overlay(layout, token, publish=True):
     font_size = max(12, min(48, int(layout.get("font_size", 24))))
     box_opacity = max(0, min(100, int(layout.get("box_opacity", 68))))
     box_alpha = int(round(box_opacity * 2.55))
-    bar_side = layout.get("progress_bar_side", "right")
-    if bar_side not in ("right", "left", "off"):
+    bar_side = layout.get("progress_bar_side") or layout.get("progress_bar_position") or "right"
+    if bar_side not in BAR_POSITIONS:
         bar_side = "right"
     bar_backdrop = bool(layout.get("progress_bar_backdrop", False))
+    label_pos = str(layout.get("progress_label_position", "end") or "end").strip().lower()
+    if label_pos not in LABEL_POSITIONS:
+        label_pos = "end"
+    bar_rgb = parse_hex_color(layout.get("progress_bar_color"), "#34D399")
     hide_when_idle = bool(layout.get("hide_when_idle", True))
 
     # Fetch progress percentage
@@ -397,15 +419,16 @@ def render_overlay(layout, token):
         slot_lines["bottom_left"] = rest[:first_idx] + eta_rows + layer_rows + rest[first_idx:]
     slot_lines = {k: [(lbl, val) for _, lbl, val in v] for k, v in slot_lines.items()}
 
-    # Atomically write per-slot textfiles
-    slot_texts = {}
-    for s in SLOTS:
-        txt = "\n".join(f"{lbl}: {val}" if lbl else val for lbl, val in slot_lines[s])
-        slot_texts[s] = txt
-        tmp = f"/tmp/overlay_{s}.txt.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(txt)
-        os.replace(tmp, f"/tmp/overlay_{s}.txt")
+    slot_texts = {
+        s: "\n".join(f"{lbl}: {val}" if lbl else val for lbl, val in slot_lines[s]) for s in SLOTS
+    }
+    if publish:
+        # Atomically write per-slot textfiles
+        for s in SLOTS:
+            tmp = f"/tmp/overlay_{s}.txt.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(slot_texts[s])
+            os.replace(tmp, f"/tmp/overlay_{s}.txt")
 
     # Render 1280x720 RGBA HUD canvas
     img = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
@@ -448,7 +471,7 @@ def render_overlay(layout, token):
     right_margin = margin_x + (bar_clearance if (show_bar and bar_side == "right") else 0)
 
     # 1. Draw vertical progress bar (right or left)
-    if show_bar:
+    if show_bar and bar_side in ("right", "left"):
         ref = draw.textbbox((0, 0), "100%", font=font_pct)
         ref_w = ref[2] - ref[0]
         text_pad = 3
@@ -487,38 +510,179 @@ def render_overlay(layout, token):
         ph = pb[3] - pb[1]
 
         py0 = 18
-        bar_top = py0 + pb[1] + ph + 14
-        bar_bot = CANVAS_H - 24 - (bar_margin if bar_backdrop else 4)
+        label_gap = pb[1] + ph + 14
+        end_margin = bar_margin if bar_backdrop else 4
+        if label_pos == "end":
+            bar_top = py0 + label_gap
+            bar_bot = CANVAS_H - 24 - end_margin
+        elif label_pos == "start":
+            bar_top = py0 + end_margin
+            bar_bot = CANVAS_H - 24 - label_gap
+        else:
+            bar_top = py0 + end_margin
+            bar_bot = CANVAS_H - 24 - end_margin
         bar_h = bar_bot - bar_top
-        py1 = bar_bot + bar_margin
+        if label_pos == "start":
+            # Mirror of the "end" layout: same gap between bar end and backdrop end.
+            py1 = CANVAS_H - 24 + (bar_margin - end_margin)
+        else:
+            py1 = bar_bot + bar_margin
+        py0_box = py0 if label_pos == "end" else py0 - (bar_margin - end_margin)
 
         bx0 = cx - bar_w / 2
         bx1 = cx + bar_w / 2
 
         if bar_backdrop:
-            draw.rounded_rectangle([px0, py0, px1, py1], radius=pill_radius, fill=bg_fill, outline=border_col, width=1)
-            draw.text((cx, py0 + 10 - pb[1]), pct_text, font=font_pct, fill=val_col, anchor="mt")
+            draw.rounded_rectangle([px0, py0_box, px1, py1], radius=pill_radius, fill=bg_fill, outline=border_col, width=1)
             draw.rounded_rectangle([bx0, bar_top, bx1, bar_bot], radius=bar_radius, fill=(255, 255, 255, 36))
+            fill_h = 0
             if prog_pct is not None and prog_pct > 0:
                 fill_h = max(bar_w, int(round(bar_h * (prog_pct / 100.0))))
                 fy0 = max(bar_top, bar_bot - fill_h)
-                fill_col = (52, 211, 153, 245) if prog_pct < 100 else (96, 165, 250, 245)
-                draw.rounded_rectangle([bx0, fy0, bx1, bar_bot], radius=bar_radius, fill=fill_col)
+                draw.rounded_rectangle([bx0, fy0, bx1, bar_bot], radius=bar_radius, fill=fill_color(bar_rgb, prog_pct))
         else:
             # Outline style: no tall backdrop box; crisp black outline on % text and bar track
             pct_stroke_w = max(2, outline_width) if text_style == "outline" else 2
             pct_stroke = {"stroke_width": pct_stroke_w, "stroke_fill": outline_rgb + (255,)}
-            draw.text((cx, py0 + 10 - pb[1]), pct_text, font=font_pct, fill=text_rgb + (255,), anchor="mt", **pct_stroke)
             # Dark translucent track
             draw.rounded_rectangle([bx0, bar_top, bx1, bar_bot], radius=bar_radius, fill=(0, 0, 0, 120))
             # Active fill inside track
+            fill_h = 0
             if prog_pct is not None and prog_pct > 0:
                 fill_h = max(bar_w, int(round(bar_h * (prog_pct / 100.0))))
                 fy0 = max(bar_top, bar_bot - fill_h)
-                fill_col = (52, 211, 153, 245) if prog_pct < 100 else (96, 165, 250, 245)
-                draw.rounded_rectangle([bx0 + 1, fy0 + 1, bx1 - 1, bar_bot - 1], radius=max(1, bar_radius - 1), fill=fill_col)
+                draw.rounded_rectangle([bx0 + 1, fy0 + 1, bx1 - 1, bar_bot - 1], radius=max(1, bar_radius - 1), fill=fill_color(bar_rgb, prog_pct))
             # Crisp 2px outer black border on top so edges stay razor-sharp
             draw.rounded_rectangle([bx0, bar_top, bx1, bar_bot], radius=bar_radius, fill=None, outline=outline_rgb + (235,), width=2)
+
+        # Percentage label
+        if label_pos != "off":
+            half = ph / 2
+            if label_pos == "end":
+                ly = py0 + 10 - pb[1]
+                anchor = "mt"
+            elif label_pos == "start":
+                ly = bar_bot + 14 - pb[1]
+                anchor = "mt"
+            elif label_pos == "middle":
+                ly = (bar_top + bar_bot) / 2
+                anchor = "mm"
+            else:  # follow: centered on the fill edge, kept inside the bar
+                edge = bar_bot - fill_h
+                ly = clamp(edge, bar_top + half + 2, bar_bot - half - 2)
+                anchor = "mm"
+            if bar_backdrop and label_pos in ("end", "start"):
+                draw.text((cx, ly), pct_text, font=font_pct, fill=val_col, anchor=anchor)
+            else:
+                pct_stroke_w = max(2, outline_width) if text_style == "outline" else 2
+                draw.text((cx, ly), pct_text, font=font_pct, fill=text_rgb + (255,), anchor=anchor,
+                          stroke_width=pct_stroke_w, stroke_fill=outline_rgb + (255,))
+
+    top_push = 0
+    bottom_push = 0
+
+    # 1b. Draw horizontal progress bar (top or bottom)
+    if show_bar and bar_side in ("top", "bottom"):
+        ref = draw.textbbox((0, 0), "100%", font=font_pct)
+        ref_w = ref[2] - ref[0]
+        ref_h = ref[3] - ref[1]
+        try:
+            bar_t = max(4, min(60, int(layout.get("progress_bar_width", 18))))
+        except (TypeError, ValueError):
+            bar_t = 18
+        try:
+            bar_radius = max(0, min(bar_t / 2, float(layout.get("progress_bar_radius", 5))))
+        except (TypeError, ValueError):
+            bar_radius = 5
+        pad = max(6, int(round(bar_t * 0.45)))
+        gap = 14
+        edge_inset = 10
+        side_inset = margin_x
+
+        pct_text = f"{int(round(prog_pct))}%" if prog_pct is not None else "--%"
+        pb = draw.textbbox((0, 0), pct_text, font=font_pct)
+        pct_h = pb[3] - pb[1]
+
+        if bar_backdrop:
+            pill_h = max(bar_t, ref_h) + 2 * pad
+            pill_x0 = side_inset
+            pill_x1 = CANVAS_W - side_inset
+            inner_x0 = pill_x0 + pad + 4
+            inner_x1 = pill_x1 - pad - 4
+        else:
+            pill_h = max(bar_t, ref_h + 2 * max(2, outline_width))
+            pill_x0 = side_inset
+            pill_x1 = CANVAS_W - side_inset
+            inner_x0 = pill_x0 + 2
+            inner_x1 = pill_x1 - 2
+
+        if bar_side == "top":
+            pill_y0 = edge_inset
+            pill_y1 = pill_y0 + pill_h
+        else:
+            pill_y1 = CANVAS_H - edge_inset
+            pill_y0 = pill_y1 - pill_h
+        cy = (pill_y0 + pill_y1) / 2
+
+        # end: label right of the bar; start: label left of the bar; otherwise bar uses full width
+        if label_pos == "end":
+            bx0 = inner_x0
+            bx1 = inner_x1 - ref_w - gap
+        elif label_pos == "start":
+            bx0 = inner_x0 + ref_w + gap
+            bx1 = inner_x1
+        else:
+            bx0 = inner_x0
+            bx1 = inner_x1
+        by0 = cy - bar_t / 2
+        by1 = cy + bar_t / 2
+
+        if bar_backdrop:
+            try:
+                pill_radius = max(0, min(pill_h / 2, int(layout.get("progress_backdrop_radius", 9))))
+            except (TypeError, ValueError):
+                pill_radius = 9
+            draw.rounded_rectangle([pill_x0, pill_y0, pill_x1, pill_y1], radius=pill_radius, fill=bg_fill, outline=border_col, width=1)
+            draw.rounded_rectangle([bx0, by0, bx1, by1], radius=bar_radius, fill=(255, 255, 255, 36))
+            fill_w = 0
+            if prog_pct is not None and prog_pct > 0:
+                fill_w = max(bar_t, int(round((bx1 - bx0) * (prog_pct / 100.0))))
+                draw.rounded_rectangle([bx0, by0, min(bx1, bx0 + fill_w), by1], radius=bar_radius, fill=fill_color(bar_rgb, prog_pct))
+        else:
+            pct_stroke_w = max(2, outline_width) if text_style == "outline" else 2
+            pct_stroke = {"stroke_width": pct_stroke_w, "stroke_fill": outline_rgb + (255,)}
+            draw.rounded_rectangle([bx0, by0, bx1, by1], radius=bar_radius, fill=(0, 0, 0, 120))
+            fill_w = 0
+            if prog_pct is not None and prog_pct > 0:
+                fill_w = max(bar_t, int(round((bx1 - bx0) * (prog_pct / 100.0))))
+                fx1 = min(bx1, bx0 + fill_w)
+                draw.rounded_rectangle([bx0 + 1, by0 + 1, fx1 - 1, by1 - 1], radius=max(1, bar_radius - 1), fill=fill_color(bar_rgb, prog_pct))
+            draw.rounded_rectangle([bx0, by0, bx1, by1], radius=bar_radius, fill=None, outline=outline_rgb + (235,), width=2)
+
+        # Percentage label, vertically centered on the bar centerline
+        if label_pos != "off":
+            half_w = (pb[2] - pb[0]) / 2
+            if label_pos == "end":
+                lx, anchor = inner_x1, "rm"
+            elif label_pos == "start":
+                lx, anchor = inner_x0, "lm"
+            elif label_pos == "middle":
+                lx, anchor = (bx0 + bx1) / 2, "mm"
+            else:  # follow
+                lx = clamp(bx0 + fill_w, bx0 + half_w + 2, bx1 - half_w - 2)
+                anchor = "mm"
+            if bar_backdrop and label_pos in ("end", "start"):
+                draw.text((lx, cy), pct_text, font=font_pct, fill=val_col, anchor=anchor)
+            else:
+                pct_stroke_w = max(2, outline_width) if text_style == "outline" else 2
+                draw.text((lx, cy), pct_text, font=font_pct, fill=text_rgb + (255,), anchor=anchor,
+                          stroke_width=pct_stroke_w, stroke_fill=outline_rgb + (255,))
+
+        # Push text on the same edge away from the bar footprint, with breathing room.
+        if bar_side == "top":
+            top_push = int(round(pill_y1 + 12))
+        else:
+            bottom_push = int(round(CANVAS_H - pill_y0 + 12))
 
     # 2. Measure all non-empty slots first (needed for shared label column mode)
     pad_x = 16
@@ -599,9 +763,9 @@ def render_overlay(layout, token):
             x0 = (CANVAS_W - box_w) // 2
 
         if slot.startswith("top_"):
-            y0 = margin_y
+            y0 = max(margin_y, top_push)
         else:
-            y0 = CANVAS_H - margin_y - box_h
+            y0 = CANVAS_H - max(margin_y, bottom_push) - box_h
 
         if text_style == "backdrop":
             draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h], radius=10, fill=bg_fill, outline=border_col, width=1)
@@ -637,6 +801,10 @@ def render_overlay(layout, token):
     buf = io.BytesIO()
     img.save(buf, format="PNG", compress_level=1)
     png_bytes = buf.getvalue()
+
+    if not publish:
+        # Draft preview: never touch the live overlay, text files, or status.
+        return png_bytes
 
     tmp_png = OVERLAY_PNG_PATH + ".tmp"
     with open(tmp_png, "wb") as f:
@@ -759,6 +927,59 @@ def local_host(token):
         with _local_host_lock:
             _local_host_cache.update(host=host, expires=now + LOCAL_HOST_TTL)
     return host
+
+
+def merge_layout(current, incoming):
+    """Apply validated fields from incoming onto current (in place) and return it."""
+    if "progress_bar_position" in incoming and "progress_bar_side" not in incoming:
+        incoming = dict(incoming, progress_bar_side=incoming["progress_bar_position"])
+    for k in ("camera_source", "channel_name", "public_host", "progress_bar_side", "progress_entity", "stage_entity"):
+        if k in incoming:
+            current[k] = str(incoming[k]).strip()
+    if current.get("progress_bar_side") not in BAR_POSITIONS:
+        current["progress_bar_side"] = "right"
+    for k in ("poll_interval", "output_fps", "font_size", "box_opacity"):
+        if k in incoming:
+            current[k] = int(incoming[k])
+    for k in ("progress_bar_backdrop", "hide_when_idle"):
+        if k in incoming:
+            current[k] = bool(incoming[k])
+    if "tabular_labels" in incoming:
+        current["tabular_labels"] = normalize_tabular_mode(incoming["tabular_labels"])
+    if incoming.get("hwaccel") in ("cpu", "vaapi", "nvenc"):
+        current["hwaccel"] = incoming["hwaccel"]
+    for k, lo, hi in (("progress_bar_width", 4, 80), ("progress_bar_radius", 0, 40), ("progress_backdrop_radius", 0, 40)):
+        if k in incoming:
+            current[k] = max(lo, min(hi, int(incoming[k])))
+    if "outline_width" in incoming:
+        current["outline_width"] = max(0, min(8, int(incoming["outline_width"])))
+    if incoming.get("text_style") in ("outline", "backdrop"):
+        current["text_style"] = incoming["text_style"]
+    if incoming.get("label_order") in ("value_first", "label_first"):
+        current["label_order"] = incoming["label_order"]
+    if "progress_label_position" in incoming:
+        lp = str(incoming["progress_label_position"] or "").strip().lower()
+        current["progress_label_position"] = lp if lp in LABEL_POSITIONS else "end"
+    for k in ("text_color", "outline_color", "progress_bar_color"):
+        if k in incoming:
+            current[k] = str(incoming[k]).strip()
+    if "items" in incoming and isinstance(incoming["items"], list):
+        clean_items = []
+        for i, it in enumerate(incoming["items"]):
+            pos = it.get("position", "top_right")
+            if pos not in SLOTS:
+                pos = "top_right"
+            clean_items.append({
+                "id": str(it.get("id") or f"item_{i}"),
+                "enabled": bool(it.get("enabled", True)),
+                "position": pos,
+                "label": str(it.get("label") or "").strip(),
+                "entity": str(it.get("entity") or "").strip(),
+                "target_entity": str(it.get("target_entity") or "").strip(),
+                "format": str(it.get("format") or "auto").strip(),
+            })
+        current["items"] = clean_items
+    return current
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -920,52 +1141,34 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length > 0 else b"{}"
 
+        if path == "/api/preview.jpg":
+            # Draft preview: merge over the saved layout without saving or touching the live overlay.
+            try:
+                incoming = json.loads(body.decode("utf-8") or "{}")
+                if not isinstance(incoming, dict):
+                    incoming = {}
+                if isinstance(incoming.get("layout"), dict):
+                    incoming = incoming["layout"]
+                draft = merge_layout(copy.deepcopy(load_layout()), incoming)
+                overlay = Image.open(io.BytesIO(render_overlay(draft, self.token, publish=False))).convert("RGBA")
+                raw_bytes = fetch_camera_snapshot(draft.get("camera_source", "camera.bambu_p1s_camera"), self.token)
+                base = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+                if overlay.size != base.size:
+                    overlay = overlay.resize(base.size, Image.Resampling.LANCZOS)
+                base = Image.alpha_composite(base, overlay)
+                out = io.BytesIO()
+                base.convert("RGB").save(out, format="JPEG", quality=88)
+                self.send_bytes(200, "image/jpeg", out.getvalue())
+            except Exception as e:
+                self.send_json(502, {"error": str(e)})
+            return
+
         if path == "/api/config":
             try:
                 incoming = json.loads(body.decode("utf-8"))
                 current = load_layout()
                 # Merge safely
-                for k in ("camera_source", "channel_name", "public_host", "progress_bar_side", "progress_entity", "stage_entity"):
-                    if k in incoming:
-                        current[k] = str(incoming[k]).strip()
-                for k in ("poll_interval", "output_fps", "font_size", "box_opacity"):
-                    if k in incoming:
-                        current[k] = int(incoming[k])
-                for k in ("progress_bar_backdrop", "hide_when_idle"):
-                    if k in incoming:
-                        current[k] = bool(incoming[k])
-                if "tabular_labels" in incoming:
-                    current["tabular_labels"] = normalize_tabular_mode(incoming["tabular_labels"])
-                if incoming.get("hwaccel") in ("cpu", "vaapi", "nvenc"):
-                    current["hwaccel"] = incoming["hwaccel"]
-                for k, lo, hi in (("progress_bar_width", 4, 80), ("progress_bar_radius", 0, 40), ("progress_backdrop_radius", 0, 40)):
-                    if k in incoming:
-                        current[k] = max(lo, min(hi, int(incoming[k])))
-                if "outline_width" in incoming:
-                    current["outline_width"] = max(0, min(8, int(incoming["outline_width"])))
-                if incoming.get("text_style") in ("outline", "backdrop"):
-                    current["text_style"] = incoming["text_style"]
-                if incoming.get("label_order") in ("value_first", "label_first"):
-                    current["label_order"] = incoming["label_order"]
-                for k in ("text_color", "outline_color"):
-                    if k in incoming:
-                        current[k] = str(incoming[k]).strip()
-                if "items" in incoming and isinstance(incoming["items"], list):
-                    clean_items = []
-                    for i, it in enumerate(incoming["items"]):
-                        pos = it.get("position", "top_right")
-                        if pos not in SLOTS:
-                            pos = "top_right"
-                        clean_items.append({
-                            "id": str(it.get("id") or f"item_{i}"),
-                            "enabled": bool(it.get("enabled", True)),
-                            "position": pos,
-                            "label": str(it.get("label") or "").strip(),
-                            "entity": str(it.get("entity") or "").strip(),
-                            "target_entity": str(it.get("target_entity") or "").strip(),
-                            "format": str(it.get("format") or "auto").strip(),
-                        })
-                    current["items"] = clean_items
+                merge_layout(current, incoming)
                 save_layout(current)
                 render_overlay(current, self.token)
                 self.send_json(200, {"ok": True, "layout": current})

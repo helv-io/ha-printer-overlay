@@ -1,5 +1,5 @@
 name: "3D Printer Camera Overlay"
-version: "0.3.2"
+version: "0.3.3"
 slug: "printer_overlay"
 description: "3D printer telemetry overlay on a camera stream, served via go2rtc"
 arch:
@@ -35,6 +35,8 @@ options:
   remaining_time_entity: "sensor.bambu_p1s_remaining_time"
   progress_bar_side: "right"
   progress_bar_backdrop: false
+  progress_label_position: "end"
+  progress_bar_color: "#34D399"
   progress_bar_width: 18
   progress_bar_radius: 5
   progress_backdrop_radius: 9
@@ -65,8 +67,10 @@ schema:
   layer_entity: str?
   total_layers_entity: str?
   remaining_time_entity: str?
-  progress_bar_side: "list(right|left|off)"
+  progress_bar_side: "list(right|left|top|bottom|off)"
   progress_bar_backdrop: bool
+  progress_label_position: "list(end|middle|start|follow|off)"
+  progress_bar_color: str
   progress_bar_width: "int(4,60)"
   progress_bar_radius: "int(0,30)"
   progress_backdrop_radius: "int(0,34)"

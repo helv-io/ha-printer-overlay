@@ -147,6 +147,8 @@
           <select id="progressBarSide">
             <option value="right">Right</option>
             <option value="left">Left</option>
+            <option value="top">Top</option>
+            <option value="bottom">Bottom</option>
             <option value="off">Off</option>
           </select>
         </div>
@@ -199,6 +201,22 @@
         <div class="field">
           <label for="outlineColor">Outline Color</label>
           <input id="outlineColor" type="color" value="#000000">
+        </div>
+      </div>
+      <div class="fields-2">
+        <div class="field">
+          <label for="progressBarColor">Bar Color</label>
+          <input id="progressBarColor" type="color" value="#34d399">
+        </div>
+        <div class="field">
+          <label for="progressLabelPosition">Percent Label</label>
+          <select id="progressLabelPosition">
+            <option value="end">End</option>
+            <option value="middle">Middle</option>
+            <option value="start">Start</option>
+            <option value="follow">Follow Fill</option>
+            <option value="off">Off</option>
+          </select>
         </div>
       </div>
       <div class="field">
@@ -302,8 +320,45 @@ function setToast(msg) {
   if (msg) setTimeout(() => { if (el.textContent === msg) el.textContent = ""; }, 3000);
 }
 
+let previewTimer = null;
+let previewSeq = 0;
+let previewAbort = null;
+let previewUrl = null;
+
 function refreshPreview() {
-  document.getElementById("previewImg").src = "api/preview.jpg?t=" + Date.now();
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(renderDraftPreview, 200);
+}
+
+function refreshPreviewNow() {
+  clearTimeout(previewTimer);
+  renderDraftPreview();
+}
+
+async function renderDraftPreview() {
+  const seq = ++previewSeq;
+  if (previewAbort) previewAbort.abort();
+  const ctrl = new AbortController();
+  previewAbort = ctrl;
+  try {
+    const r = await fetch("api/preview.jpg", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(collectForm()),
+      signal: ctrl.signal,
+    });
+    if (!r.ok) return;
+    const blob = await r.blob();
+    if (seq !== previewSeq) return;
+    const url = URL.createObjectURL(blob);
+    const img = document.getElementById("previewImg");
+    const old = previewUrl;
+    previewUrl = url;
+    img.onload = () => { if (old) URL.revokeObjectURL(old); };
+    img.src = url;
+  } catch (e) {
+    // Aborted by a newer request, or transient network error.
+  }
 }
 
 function renderUrls(urls) {
@@ -333,7 +388,7 @@ function renderItems() {
     chk.type = "checkbox";
     chk.checked = item.enabled !== false;
     chk.title = "Enable item";
-    chk.addEventListener("change", () => { item.enabled = chk.checked; });
+    chk.addEventListener("change", () => { item.enabled = chk.checked;  refreshPreview(); });
 
     const posSel = document.createElement("select");
     for (const [val, txt] of POSITIONS) {
@@ -342,27 +397,27 @@ function renderItems() {
       if (item.position === val) o.selected = true;
       posSel.appendChild(o);
     }
-    posSel.addEventListener("change", () => { item.position = posSel.value; });
+    posSel.addEventListener("change", () => { item.position = posSel.value;  refreshPreview(); });
 
     const lblInp = document.createElement("input");
     lblInp.type = "text";
     lblInp.placeholder = "Label";
     lblInp.value = item.label || "";
-    lblInp.addEventListener("input", () => { item.label = lblInp.value; });
+    lblInp.addEventListener("input", () => { item.label = lblInp.value;  refreshPreview(); });
 
     const entInp = document.createElement("input");
     entInp.type = "text";
     entInp.setAttribute("list", "allEntities");
     entInp.placeholder = "Entity ID";
     entInp.value = item.entity || "";
-    entInp.addEventListener("input", () => { item.entity = entInp.value; });
+    entInp.addEventListener("input", () => { item.entity = entInp.value;  refreshPreview(); });
 
     const tgtInp = document.createElement("input");
     tgtInp.type = "text";
     tgtInp.setAttribute("list", "allEntities");
     tgtInp.placeholder = "Target";
     tgtInp.value = item.target_entity || "";
-    tgtInp.addEventListener("input", () => { item.target_entity = tgtInp.value; });
+    tgtInp.addEventListener("input", () => { item.target_entity = tgtInp.value;  refreshPreview(); });
 
     const fmtSel = document.createElement("select");
     for (const [val, txt] of FORMATS) {
@@ -371,7 +426,7 @@ function renderItems() {
       if ((item.format || "auto") === val) o.selected = true;
       fmtSel.appendChild(o);
     }
-    fmtSel.addEventListener("change", () => { item.format = fmtSel.value; });
+    fmtSel.addEventListener("change", () => { item.format = fmtSel.value;  refreshPreview(); });
 
     const delBtn = document.createElement("button");
     delBtn.className = "sm danger";
@@ -379,6 +434,7 @@ function renderItems() {
     delBtn.addEventListener("click", () => {
       layout.items.splice(idx, 1);
       renderItems();
+      refreshPreview();
     });
 
     row.append(chk, posSel, lblInp, entInp, tgtInp, fmtSel, delBtn);
@@ -401,6 +457,8 @@ function populateForm() {
   document.getElementById("labelOrder").value = layout.label_order || "value_first";
   document.getElementById("textColor").value = layout.text_color || "#ffffff";
   document.getElementById("outlineColor").value = layout.outline_color || "#000000";
+  document.getElementById("progressBarColor").value = layout.progress_bar_color || "#34d399";
+  document.getElementById("progressLabelPosition").value = layout.progress_label_position || "end";
   document.getElementById("outlineWidth").value = layout.outline_width ?? 3;
   document.getElementById("outlineWidthVal").textContent = layout.outline_width ?? 3;
   document.getElementById("progressBarWidth").value = layout.progress_bar_width ?? 18;
@@ -424,7 +482,7 @@ async function loadAll() {
   layout = cfg.layout;
   populateForm();
   renderUrls(cfg.urls);
-  refreshPreview();
+  refreshPreviewNow();
 
   if (entRes.ok) {
     const { entities } = await entRes.json();
@@ -476,8 +534,9 @@ document.getElementById("refreshBtn").addEventListener("click", refreshPreview);
 document.getElementById("addItemBtn").addEventListener("click", () => {
   layout.items.push({ id: "item_" + Date.now(), enabled: true, position: "top_left", label: "", entity: "", target_entity: "", format: "auto" });
   renderItems();
+  refreshPreview();
 });
-document.getElementById("saveBtn").addEventListener("click", async () => {
+function collectForm() {
   layout.camera_source = document.getElementById("cameraSource").value.trim();
   layout.progress_bar_side = document.getElementById("progressBarSide").value;
   layout.progress_entity = document.getElementById("progressEntity").value.trim();
@@ -490,6 +549,8 @@ document.getElementById("saveBtn").addEventListener("click", async () => {
   layout.label_order = document.getElementById("labelOrder").value;
   layout.text_color = document.getElementById("textColor").value;
   layout.outline_color = document.getElementById("outlineColor").value;
+  layout.progress_bar_color = document.getElementById("progressBarColor").value;
+  layout.progress_label_position = document.getElementById("progressLabelPosition").value;
   layout.outline_width = parseInt(document.getElementById("outlineWidth").value, 10);
   layout.progress_bar_width = parseInt(document.getElementById("progressBarWidth").value, 10);
   layout.progress_bar_radius = parseInt(document.getElementById("progressBarRadius").value, 10);
@@ -499,23 +560,37 @@ document.getElementById("saveBtn").addEventListener("click", async () => {
   layout.stage_entity = document.getElementById("stageEntity").value.trim();
   layout.tabular_labels = document.getElementById("tabularLabels").value;
   layout.hwaccel = document.getElementById("hwaccel").value;
+  return layout;
+}
+
+document.getElementById("saveBtn").addEventListener("click", async () => {
+  collectForm();
   const r = await fetch("api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(layout) });
   if (r.ok) {
     setToast("Saved");
-    refreshPreview();
+    refreshPreviewNow();
   } else {
     setToast("Save failed");
   }
 });
 document.getElementById("resetBtn").addEventListener("click", async () => {
-  const r = await fetch("api/reset", { method: "POST" });
+  // Discard unsaved edits: reload the saved config.
+  const r = await fetch("api/config");
   if (r.ok) {
     const data = await r.json();
     layout = data.layout;
     populateForm();
+    renderUrls(data.urls);
     setToast("Reset");
-    refreshPreview();
+    refreshPreviewNow();
   }
+});
+
+document.addEventListener("input", (e) => {
+  if (e.target.closest && e.target.closest(".card")) refreshPreview();
+});
+document.addEventListener("change", (e) => {
+  if (e.target.closest && e.target.closest(".card")) refreshPreview();
 });
 
 loadAll();

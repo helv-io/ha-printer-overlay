@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3
+
+- Progress bar positions `top` and `bottom` (horizontal); text on that edge moves out of the way.
+- `progress_label_position`: `end`, `middle`, `start`, `follow`, `off`.
+- `progress_bar_color`.
+- Web UI previews unsaved changes live. Reset reloads the saved config instead of restoring defaults.
+
 ## 0.3.2
 
 - Stream and playlist URLs default to Home Assistant's Local network host; `public_host` overrides. Ports in either are ignored.

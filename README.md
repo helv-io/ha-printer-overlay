@@ -22,8 +22,10 @@ Home Assistant App that draws 3D printer telemetry and a vertical progress bar o
 | `stage_entity` | `sensor.bambu_p1s_current_stage` | Stage used for idle detection |
 | `layer_entity`, `total_layers_entity` | Bambu P1S sensors | Layer count |
 | `remaining_time_entity` | `sensor.bambu_p1s_remaining_time` | ETA |
-| `progress_bar_side` | `right` | `right`, `left`, `off` |
+| `progress_bar_side` | `right` | `right`, `left`, `top`, `bottom`, `off` (`top`/`bottom` are horizontal) |
 | `progress_bar_backdrop` | `false` | Dark backdrop behind the bar |
+| `progress_label_position` | `end` | `end`, `middle`, `start`, `follow`, `off` |
+| `progress_bar_color` | `#34D399` | Fill color |
 | `progress_bar_width` | `18` | px |
 | `progress_bar_radius` | `5` | px |
 | `progress_backdrop_radius` | `9` | px |
@@ -43,7 +45,7 @@ Home Assistant App that draws 3D printer telemetry and a vertical progress bar o
 | `box_opacity` | `68` | % |
 | `public_host` | `""` | Host override for stream URLs (port ignored) |
 
-Overlay items and slots can also be edited in the Web UI.
+Overlay items and slots can also be edited in the Web UI, which previews unsaved changes live.
 
 ## Streams
 
