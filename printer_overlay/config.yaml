@@ -1,7 +1,7 @@
 name: "3D Printer Camera Overlay"
-version: "0.3.0"
+version: "0.3.1"
 slug: "printer_overlay"
-description: "Home Assistant App: on-demand go2rtc relay with customizable multi-position telemetry overlays, vertical progress bar, Ingress UI, and M3U playlist for TVs"
+description: "3D printer telemetry overlay on a camera stream, served via go2rtc"
 arch:
   - amd64
   - aarch64
@@ -18,9 +18,9 @@ ports:
   8558/tcp: 8558
   8098/tcp: 8098
 ports_description:
-  1988/tcp: "go2rtc HTTP API / HLS / MP4 / MJPEG"
-  8558/tcp: "go2rtc RTSP stream"
-  8098/tcp: "Ingress UI, M3U playlist, and status endpoint"
+  1988/tcp: "go2rtc HTTP / HLS / MJPEG"
+  8558/tcp: "RTSP"
+  8098/tcp: "Web UI, M3U playlist"
 options:
   camera_source: "camera.bambu_p1s_camera"
   bed_temp_entity: "sensor.bambu_p1s_bed_temperature"

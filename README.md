@@ -1,32 +1,58 @@
-# 3D Printer Camera Overlay — Home Assistant App
+# 3D Printer Camera Overlay
 
-A lightweight Home Assistant App that composites live 3D printer telemetry (nozzle/bed temperatures, ETA, layer progress, print stage, and a vertical progress bar) onto any Home Assistant camera entity and serves the resulting stream via `go2rtc` (HLS, WebRTC, RTSP, and MJPEG).
+Home Assistant App that draws 3D printer telemetry and a vertical progress bar on a camera stream and serves it via `go2rtc`. Encoding runs only while a viewer is connected.
 
-Designed for zero idle CPU: FFmpeg only spawns on-demand when a viewer or TV connects to `go2rtc`, and tears down automatically once all viewers disconnect.
-
-## Installation
+## Install
 
 [![Add Repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fhelv-io%2Fha-printer-overlay)
 
-1. Click the badge above, or in Home Assistant go to **Settings → Apps → App Store → ⋮ (top right) → Repositories** and add:
-   ```
-   https://github.com/helv-io/ha-printer-overlay
-   ```
-2. Install **3D Printer Camera Overlay** and start the App.
-3. Open **Open Web UI** (Ingress) to configure your camera entity, telemetry slots, progress bar, and live preview.
+1. Add `https://github.com/helv-io/ha-printer-overlay` under **Settings → Apps → App Store → ⋮ → Repositories**.
+2. Install **3D Printer Camera Overlay** and start it.
+3. Configure it in the App's **Web UI**.
 
-## Features
+## Options
 
-- **Interactive Ingress UI** with live preview and instant config persistence.
-- **6 Flexible Text Slots** (`top_left`, `top_center`, `top_right`, `bottom_left`, `bottom_center`, `bottom_right`) powered by Home Assistant entity templates (`{{ states('sensor.your_entity') }}`).
-- **Movie-Subtitle Outline or Pill Style**, configurable font size, outline width/color, label order (`value_first` or `label_first`), and 3-way `tabular_labels` alignment (`shared`, `corner`, or `off`).
-- **Clean Vertical Progress Bar** with optional `progress_bar_backdrop` toggle (default `false` for maximum frame visibility with crisp 2 px outline and outlined percentage text).
-- **Idle Auto-Hide** (`hide_when_idle`, default `true`): automatically hides the progress bar, `Layer`, and `ETA` when the printer stage is idle or finished, while keeping nozzle/bed temperatures and stage visible.
-- **On-Demand Hardware-Accelerated Encoding** (`hwaccel`: `cpu`, `vaapi`, or `nvenc`, default `cpu`) with automatic fallback to `libx264` if hardware acceleration is unavailable.
-- **Multiple Stream Outputs** via `go2rtc`:
-  - HLS: `http://<home-assistant>:1984/api/stream.m3u8?src=printer_overlay`
-  - WebRTC / MSE: `http://<home-assistant>:1984/stream.html?src=printer_overlay`
-  - RTSP: `rtsp://<home-assistant>:8554/printer_overlay`
+| Option | Default | Description |
+| --- | --- | --- |
+| `camera_source` | `camera.bambu_p1s_camera` | Camera entity or stream URL |
+| `bed_temp_entity`, `bed_target_entity` | Bambu P1S sensors | Bed temperature and target |
+| `nozzle_temp_entity`, `nozzle_target_entity` | Bambu P1S sensors | Nozzle temperature and target |
+| `progress_entity` | `sensor.bambu_p1s_print_progress` | Progress % |
+| `status_entity` | `sensor.bambu_p1s_current_stage` | Stage text |
+| `stage_entity` | `sensor.bambu_p1s_current_stage` | Stage used for idle detection |
+| `layer_entity`, `total_layers_entity` | Bambu P1S sensors | Layer count |
+| `remaining_time_entity` | `sensor.bambu_p1s_remaining_time` | ETA |
+| `progress_bar_side` | `right` | `right`, `left`, `off` |
+| `progress_bar_backdrop` | `false` | Dark backdrop behind the bar |
+| `progress_bar_width` | `18` | px |
+| `progress_bar_radius` | `5` | px |
+| `progress_backdrop_radius` | `9` | px |
+| `hide_when_idle` | `true` | Hide bar, Layer and ETA when idle |
+| `text_style` | `outline` | `outline`, `backdrop` |
+| `text_color` | `#FFFFFF` | |
+| `outline_color` | `#000000` | |
+| `outline_width` | `3` | px |
+| `label_order` | `value_first` | `value_first`, `label_first` |
+| `tabular_labels` | `shared` | `shared`, `corner`, `off` |
+| `hwaccel` | `cpu` | `cpu`, `vaapi`, `nvenc`; falls back to `libx264` |
+| `poll_interval` | `5` | s |
+| `output_fps` | `2` | |
+| `stream_name` | `printer_overlay` | go2rtc stream name |
+| `channel_name` | `3D Printer` | Name in the M3U playlist |
+| `font_size` | `24` | px |
+| `box_opacity` | `68` | % |
+| `public_host` | `""` | Host used in playlist URLs |
+
+Overlay items and slots can also be edited in the Web UI.
+
+## Streams
+
+| | URL |
+| --- | --- |
+| M3U | `http://<home-assistant>:8098/printer.m3u` |
+| HLS | `http://<home-assistant>:1988/api/stream.m3u8?src=printer_overlay` |
+| MJPEG | `http://<home-assistant>:1988/api/stream.mjpeg?src=printer_overlay` |
+| RTSP | `rtsp://<home-assistant>:8558/printer_overlay` |
 
 ## License
 

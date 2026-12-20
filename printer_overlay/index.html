@@ -115,17 +115,17 @@
   <header>
     <h1>3D Printer Camera Overlay</h1>
     <div class="row">
-      <div class="pill"><span id="statusDot" class="dot"></span><span id="statusText">Checking stream...</span></div>
-      <button id="refreshBtn" class="sm">Refresh Preview</button>
-      <button id="resetBtn" class="sm">Reset P1S Defaults</button>
-      <button id="saveBtn" class="primary">Save &amp; Apply</button>
+      <div class="pill"><span id="statusDot" class="dot"></span><span id="statusText">Checking…</span></div>
+      <button id="refreshBtn" class="sm">Refresh</button>
+      <button id="resetBtn" class="sm">Reset</button>
+      <button id="saveBtn" class="primary">Save</button>
     </div>
   </header>
 
   <div class="grid">
     <div class="card">
       <div class="row-between" style="margin-bottom:10px;">
-        <h2 style="margin:0;">Live Preview</h2>
+        <h2 style="margin:0;">Preview</h2>
         <span id="toast" class="toast"></span>
       </div>
       <div class="preview-box">
@@ -135,23 +135,23 @@
     </div>
 
     <div class="card">
-      <h2>Camera &amp; HUD Layout</h2>
+      <h2>Layout</h2>
       <div class="field">
-        <label for="cameraSource">Camera Entity or Stream URL</label>
+        <label for="cameraSource">Camera</label>
         <input id="cameraSource" type="text" list="cameraEntities" placeholder="camera.bambu_p1s_camera">
         <datalist id="cameraEntities"></datalist>
       </div>
       <div class="fields-2">
         <div class="field">
-          <label for="progressBarSide">Vertical Progress Bar</label>
+          <label for="progressBarSide">Progress Bar</label>
           <select id="progressBarSide">
-            <option value="right">Right Edge (Default)</option>
-            <option value="left">Left Edge</option>
+            <option value="right">Right</option>
+            <option value="left">Left</option>
             <option value="off">Off</option>
           </select>
         </div>
         <div class="field">
-          <label for="progressEntity">Progress Entity (%)</label>
+          <label for="progressEntity">Progress Entity</label>
           <input id="progressEntity" type="text" list="allEntities" placeholder="sensor.bambu_p1s_print_progress">
         </div>
       </div>
@@ -161,17 +161,17 @@
           <input id="fontSize" type="range" min="14" max="44" value="24">
         </div>
         <div class="field">
-          <label for="boxOpacity">Backing Opacity (<span id="boxOpacityVal">68</span>%)</label>
+          <label for="boxOpacity">Backdrop Opacity (<span id="boxOpacityVal">68</span>%)</label>
           <input id="boxOpacity" type="range" min="0" max="100" value="68">
         </div>
       </div>
       <div class="fields-2">
         <div class="field">
-          <label for="channelName">M3U Channel Name</label>
+          <label for="channelName">Channel Name</label>
           <input id="channelName" type="text" placeholder="3D Printer">
         </div>
         <div class="field">
-          <label for="outputFps">Output FPS (P1S native: 1)</label>
+          <label for="outputFps">Output FPS</label>
           <input id="outputFps" type="number" min="1" max="30" value="1">
         </div>
       </div>
@@ -179,14 +179,14 @@
         <div class="field">
           <label for="textStyle">Text Style</label>
           <select id="textStyle">
-            <option value="outline">Subtitle Outline (Default)</option>
-            <option value="backdrop">Dark Backdrop Box</option>
+            <option value="outline">Outline</option>
+            <option value="backdrop">Backdrop</option>
           </select>
         </div>
         <div class="field">
           <label for="labelOrder">Label Order</label>
           <select id="labelOrder">
-            <option value="value_first">Value First (Default)</option>
+            <option value="value_first">Value First</option>
             <option value="label_first">Label First</option>
           </select>
         </div>
@@ -211,7 +211,7 @@
           <input id="progressBarWidth" type="range" min="4" max="60" value="18">
         </div>
         <div class="field">
-          <label for="progressBarRadius">Progress Bar Corner Radius (<span id="progressBarRadiusVal">5</span>px)</label>
+          <label for="progressBarRadius">Bar Radius (<span id="progressBarRadiusVal">5</span>px)</label>
           <input id="progressBarRadius" type="range" min="0" max="30" value="5">
         </div>
       </div>
@@ -219,48 +219,48 @@
         <div class="field">
           <label for="progressBarBackdrop">Progress Bar Backdrop</label>
           <select id="progressBarBackdrop">
-            <option value="false">Off — Outlined (Default)</option>
-            <option value="true">On — Dark Pill</option>
+            <option value="false">Off</option>
+            <option value="true">On</option>
           </select>
         </div>
         <div class="field">
-          <label for="progressBackdropRadius">Backdrop Corner Radius (<span id="progressBackdropRadiusVal">9</span>px)</label>
+          <label for="progressBackdropRadius">Backdrop Radius (<span id="progressBackdropRadiusVal">9</span>px)</label>
           <input id="progressBackdropRadius" type="range" min="0" max="34" value="9">
         </div>
       </div>
       <div class="fields-2">
         <div class="field">
-          <label for="hideWhenIdle">Hide Progress / Layer / ETA When Idle</label>
+          <label for="hideWhenIdle">Hide When Idle</label>
           <select id="hideWhenIdle">
-            <option value="true">On (Default)</option>
+            <option value="true">On</option>
             <option value="false">Off</option>
           </select>
         </div>
         <div class="field">
-          <label for="stageEntity">Stage Entity (for Idle Detection)</label>
+          <label for="stageEntity">Stage Entity</label>
           <input id="stageEntity" type="text" list="allEntities" placeholder="sensor.bambu_p1s_current_stage">
         </div>
       </div>
       <div class="fields-2">
         <div class="field">
-          <label for="tabularLabels">Label Column Alignment</label>
+          <label for="tabularLabels">Label Columns</label>
           <select id="tabularLabels">
-            <option value="shared">Shared Left/Right Column (Default)</option>
-            <option value="corner">Per-Corner Column</option>
-            <option value="off">Off (Inline)</option>
+            <option value="shared">Shared</option>
+            <option value="corner">Per Corner</option>
+            <option value="off">Inline</option>
           </select>
         </div>
         <div class="field">
-          <label for="hwaccel">Hardware Acceleration</label>
+          <label for="hwaccel">Encoder</label>
           <select id="hwaccel">
-            <option value="cpu">CPU — libx264 (Default)</option>
-            <option value="vaapi">VAAPI — Intel/AMD GPU</option>
-            <option value="nvenc">NVENC — NVIDIA GPU</option>
+            <option value="cpu">CPU</option>
+            <option value="vaapi">VAAPI</option>
+            <option value="nvenc">NVENC</option>
           </select>
         </div>
       </div>
       <div class="field">
-        <label for="pollInterval">Telemetry Poll Interval (seconds)</label>
+        <label for="pollInterval">Poll Interval (s)</label>
         <input id="pollInterval" type="number" min="1" max="60" value="5">
       </div>
     </div>
@@ -268,8 +268,8 @@
 
   <div class="card">
     <div class="row-between" style="margin-bottom:12px;">
-      <h2 style="margin:0;">Overlay Items</h2>
-      <button id="addItemBtn" class="sm">+ Add Overlay Item</button>
+      <h2 style="margin:0;">Items</h2>
+      <button id="addItemBtn" class="sm">Add</button>
     </div>
     <div id="items" class="items"></div>
     <datalist id="allEntities"></datalist>
@@ -316,7 +316,7 @@ function renderUrls(urls) {
     row.innerHTML = '<span class="url-label">' + label + '</span><span class="url-val"></span><button class="sm">Copy</button>';
     row.querySelector(".url-val").textContent = url;
     row.querySelector("button").addEventListener("click", () => {
-      navigator.clipboard.writeText(url).then(() => setToast(label + " URL copied"));
+      navigator.clipboard.writeText(url).then(() => setToast("Copied"));
     });
     list.appendChild(row);
   }
@@ -346,7 +346,7 @@ function renderItems() {
 
     const lblInp = document.createElement("input");
     lblInp.type = "text";
-    lblInp.placeholder = "Label (opt)";
+    lblInp.placeholder = "Label";
     lblInp.value = item.label || "";
     lblInp.addEventListener("input", () => { item.label = lblInp.value; });
 
@@ -360,7 +360,7 @@ function renderItems() {
     const tgtInp = document.createElement("input");
     tgtInp.type = "text";
     tgtInp.setAttribute("list", "allEntities");
-    tgtInp.placeholder = "Target / Max (opt)";
+    tgtInp.placeholder = "Target";
     tgtInp.value = item.target_entity || "";
     tgtInp.addEventListener("input", () => { item.target_entity = tgtInp.value; });
 
@@ -450,10 +450,10 @@ async function pollStatus() {
     const txt = document.getElementById("statusText");
     if (st.active_transcoding) {
       dot.classList.add("active");
-      txt.textContent = "Transcoding · " + st.consumers + " viewer" + (st.consumers === 1 ? "" : "s");
+      txt.textContent = "Live · " + st.consumers;
     } else {
       dot.classList.remove("active");
-      txt.textContent = "Idle · 0 transcoders";
+      txt.textContent = "Idle";
     }
   } catch {}
 }
@@ -501,7 +501,7 @@ document.getElementById("saveBtn").addEventListener("click", async () => {
   layout.hwaccel = document.getElementById("hwaccel").value;
   const r = await fetch("api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(layout) });
   if (r.ok) {
-    setToast("Saved & applied live");
+    setToast("Saved");
     refreshPreview();
   } else {
     setToast("Save failed");
@@ -513,7 +513,7 @@ document.getElementById("resetBtn").addEventListener("click", async () => {
     const data = await r.json();
     layout = data.layout;
     populateForm();
-    setToast("Reset to P1S defaults");
+    setToast("Reset");
     refreshPreview();
   }
 });
