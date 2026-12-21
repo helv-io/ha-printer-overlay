@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+- Multiple printers. Each printer has its own camera, sensors, overlay settings, live preview, and Home Assistant camera URLs.
+- Printers are stored in `/data/printers.json`. A v0.3.x single-printer setup is migrated automatically to the first printer.
+- The first printer is the default: the `printer_overlay` stream (or the `stream_name` option) and `/snapshot.jpg` keep pointing at it.
+- Each printer gets its own go2rtc stream `printer_overlay_<id>` and still `/snapshot/<id>.jpg`.
+- The M3U playlist lists every printer as its own channel.
+- Printer API: `GET`/`POST /api/printers`, `GET`/`POST`/`PUT`/`PATCH`/`DELETE /api/printers/<id>`, `POST /api/printers/<id>/test`, `POST /api/printers/order`.
+- Web UI: printer tabs with Add Printer, Rename, and Delete.
+- go2rtc restarts to pick up stream changes only when printers are added or removed.
+
 ## 0.3.4
 
 - Lightweight `GET /snapshot.jpg` on port 8098: one camera frame with the overlay composited, without starting the encoder.

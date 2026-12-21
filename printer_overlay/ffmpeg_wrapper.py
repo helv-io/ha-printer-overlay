@@ -22,32 +22,74 @@ from PIL import Image
 OPTIONS_PATH = "/data/options.json"
 LAYOUT_PATH = "/data/layout.json"
 OVERLAY_PNG_PATH = "/tmp/overlay.png"
+PRINTERS_PATH = "/data/printers.json"
+
+# Printer id passed by go2rtc as the second argument ("exec:/app/ffmpeg_wrapper.py {output} <id>").
+# Empty means the default (first) printer, which keeps the legacy exec line working.
+PRINTER_ID = ""
+
+
+def _read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def load_printer():
+    """This wrapper's printer from printers.json (by PRINTER_ID, else the first), or None."""
+    data = _read_json(PRINTERS_PATH)
+    printers = data.get("printers") if isinstance(data, dict) else None
+    if not isinstance(printers, list):
+        return None
+    printers = [p for p in printers if isinstance(p, dict) and p.get("id")]
+    if not printers:
+        return None
+    if PRINTER_ID:
+        for p in printers:
+            if p["id"] == PRINTER_ID:
+                return p
+        return {}  # printer was deleted: do not fall back to another printer's camera
+    return printers[0]
 
 
 def load_setting(key, default):
+    printer = load_printer()
+    if printer is not None:
+        val = printer.get(key)
+        return val if val not in (None, "") else default
     for path in (LAYOUT_PATH, OPTIONS_PATH):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                val = data.get(key)
-                if val not in (None, ""):
-                    return val
-        except Exception:
-            pass
+        data = _read_json(path)
+        if isinstance(data, dict):
+            val = data.get(key)
+            if val not in (None, ""):
+                return val
     return default
 
 
 def load_camera_source():
+    printer = load_printer()
+    if printer is not None:
+        return (printer.get("camera_source") or "").strip()
     for path in (LAYOUT_PATH, OPTIONS_PATH):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                src = (data.get("camera_source") or "").strip()
-                if src:
-                    return src
-        except Exception:
-            pass
+        data = _read_json(path)
+        if isinstance(data, dict):
+            src = (data.get("camera_source") or "").strip()
+            if src:
+                return src
     return "camera.bambu_p1s_camera"
+
+
+def overlay_png_path():
+    if PRINTER_ID:
+        return f"/tmp/overlay_{PRINTER_ID}.png"
+    printer = load_printer()
+    if printer and printer.get("id"):
+        path = f"/tmp/overlay_{printer['id']}.png"
+        if os.path.exists(path):
+            return path
+    return OVERLAY_PNG_PATH
 
 
 def resolve_ha_camera_url(entity_id, token):
@@ -119,12 +161,13 @@ _overlay_cache = {"mtime": None, "img": None}
 
 def latest_overlay(size):
     try:
-        mtime = os.stat(OVERLAY_PNG_PATH).st_mtime_ns
+        path = overlay_png_path()
+        mtime = os.stat(path).st_mtime_ns
     except OSError:
         return None
     if mtime != _overlay_cache["mtime"] or _overlay_cache["img"] is None:
         try:
-            with open(OVERLAY_PNG_PATH, "rb") as f:
+            with open(path, "rb") as f:
                 data = f.read()
             _overlay_cache["img"] = Image.open(io.BytesIO(data)).convert("RGBA")
             _overlay_cache["mtime"] = mtime
@@ -151,6 +194,10 @@ _latest_lock = threading.Lock()
 
 def camera_reader(camera_source, token):
     while True:
+        camera_source = load_camera_source() or camera_source
+        if not camera_source:
+            time.sleep(3)
+            continue
         try:
             resp = open_camera(camera_source, token)
             print("[wrapper] camera opened", file=sys.stderr, flush=True)
@@ -238,7 +285,10 @@ def build_ffmpeg_args(w, h, fps, gop, hwaccel, output_url):
 
 
 def main():
+    global PRINTER_ID
     output_url = sys.argv[1] if len(sys.argv) > 1 else None
+    if len(sys.argv) > 2:
+        PRINTER_ID = sys.argv[2].strip()
     token = os.environ.get("SUPERVISOR_TOKEN", "")
     camera_source = load_camera_source()
     hwaccel = str(load_setting("hwaccel", "cpu"))

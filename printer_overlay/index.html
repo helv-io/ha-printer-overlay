@@ -111,6 +111,17 @@
   .ha-url-row { grid-template-columns: 92px 1fr auto; }
   .steps { margin: 14px 0 0; padding-left: 20px; display: grid; gap: 4px; }
   .note { margin: 10px 0 0; font-size: 12px; color: var(--muted); }
+  .printers { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .printers button.tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .printers .spacer { flex: 1; }
+  dialog {
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 18px; width: min(380px, calc(100vw - 32px));
+  }
+  dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+  dialog h2 { margin: 0 0 12px; font-size: 15px; }
+  dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+  dialog .err { color: #fca5a5; font-size: 12px; min-height: 16px; margin: 0 0 6px; }
 </style>
 </head>
 <body>
@@ -124,6 +135,14 @@
       <button id="saveBtn" class="primary">Save</button>
     </div>
   </header>
+
+  <div class="card printers" id="printerBar">
+    <div class="printers" id="printerTabs" role="tablist" aria-label="Printers"></div>
+    <span class="spacer" style="flex:1"></span>
+    <button id="renamePrinterBtn" class="sm">Rename</button>
+    <button id="deletePrinterBtn" class="sm danger">Delete</button>
+    <button id="addPrinterBtn" class="sm primary">Add Printer</button>
+  </div>
 
   <div class="grid">
     <div class="card">
@@ -141,7 +160,10 @@
       <h2>Layout</h2>
       <div class="field">
         <label for="cameraSource">Camera</label>
-        <input id="cameraSource" type="text" list="cameraEntities" placeholder="camera.bambu_p1s_camera">
+        <div class="row" style="flex-wrap:nowrap;">
+          <input id="cameraSource" type="text" list="cameraEntities" placeholder="camera.example_printer_camera">
+          <button id="testCameraBtn" class="sm" type="button">Test</button>
+        </div>
         <datalist id="cameraEntities"></datalist>
       </div>
       <div class="fields-2">
@@ -308,6 +330,21 @@
   </div>
 </div>
 
+<dialog id="printerDialog">
+  <form method="dialog" id="printerForm">
+    <h2 id="printerDialogTitle">Add Printer</h2>
+    <div class="field">
+      <label for="printerDialogName">Name</label>
+      <input id="printerDialogName" type="text" maxlength="60" autocomplete="off">
+    </div>
+    <p class="err" id="printerDialogErr"></p>
+    <div class="actions">
+      <button type="button" id="printerDialogCancel" class="sm">Cancel</button>
+      <button type="submit" id="printerDialogOk" class="sm primary">Add</button>
+    </div>
+  </form>
+</dialog>
+
 <script>
 const POSITIONS = [
   ["top_left", "Top Left"],
@@ -327,6 +364,15 @@ const FORMATS = [
 ];
 
 let layout = null;
+let printers = [];
+let currentId = null;
+
+function pq() {
+  return currentId ? "printer=" + encodeURIComponent(currentId) : "";
+}
+function currentPrinter() {
+  return printers.find(p => p.id === currentId) || null;
+}
 
 function setToast(msg) {
   const el = document.getElementById("toast");
@@ -355,10 +401,12 @@ async function renderDraftPreview() {
   const ctrl = new AbortController();
   previewAbort = ctrl;
   try {
+    const draft = collectForm();
+    draft.printer = currentId;
     const r = await fetch("api/preview.jpg", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(collectForm()),
+      body: JSON.stringify(draft),
       signal: ctrl.signal,
     });
     if (!r.ok) return;
@@ -378,7 +426,7 @@ async function renderDraftPreview() {
 function renderUrls(urls) {
   const list = document.getElementById("urlList");
   list.innerHTML = "";
-  const entries = [["M3U", urls.m3u], ["HLS", urls.hls], ["MJPEG", urls.mjpeg], ["RTSP", urls.rtsp]];
+  const entries = [["M3U", urls.m3u], ["HLS", urls.hls], ["MJPEG", urls.mjpeg], ["RTSP", urls.rtsp], ["Snapshot", urls.snapshot]];
   for (const [label, url] of entries) {
     const row = document.createElement("div");
     row.className = "url-row";
@@ -391,7 +439,7 @@ function renderUrls(urls) {
   }
 }
 
-function renderHaUrls(ha) {
+function renderHaUrls(ha, p) {
   const list = document.getElementById("haUrlList");
   list.innerHTML = "";
   if (!ha) return;
@@ -508,13 +556,58 @@ function populateForm() {
   renderItems();
 }
 
-async function loadAll() {
-  const [cfgRes, entRes] = await Promise.all([fetch("api/config"), fetch("api/entities")]);
+async function loadPrinters(selectId) {
+  const r = await fetch("api/printers");
+  const data = await r.json();
+  printers = data.printers || [];
+  const want = selectId || currentId;
+  currentId = printers.some(p => p.id === want) ? want : (data.default || (printers[0] && printers[0].id) || null);
+  renderPrinterTabs();
+}
+
+function renderPrinterTabs() {
+  const tabs = document.getElementById("printerTabs");
+  tabs.innerHTML = "";
+  for (const p of printers) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "sm tab" + (p.id === currentId ? " active" : "");
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", p.id === currentId ? "true" : "false");
+    b.textContent = p.name || p.id;
+    b.addEventListener("click", () => { if (p.id !== currentId) selectPrinter(p.id); });
+    tabs.appendChild(b);
+  }
+  document.getElementById("deletePrinterBtn").disabled = printers.length <= 1;
+}
+
+async function selectPrinter(id) {
+  currentId = id;
+  renderPrinterTabs();
+  await loadConfig();
+}
+
+async function loadConfig() {
+  const cfgRes = await fetch("api/config" + (pq() ? "?" + pq() : ""));
+  if (!cfgRes.ok) return;
   const cfg = await cfgRes.json();
   layout = cfg.layout;
   populateForm();
-  renderUrls(cfg.urls);
-  renderHaUrls(cfg.ha_camera);
+  const p = currentPrinter();
+  renderUrls(p ? Object.assign({}, p.urls, { snapshot: p.snapshot }) : cfg.urls);
+  renderHaUrls(p ? p.ha_camera : cfg.ha_camera, p);
+  refreshPreviewNow();
+}
+
+async function loadAll() {
+  await loadPrinters();
+  const [cfgRes, entRes] = await Promise.all([fetch("api/config" + (pq() ? "?" + pq() : "")), fetch("api/entities")]);
+  const cfg = await cfgRes.json();
+  layout = cfg.layout;
+  populateForm();
+  const cp = currentPrinter();
+  renderUrls(cp ? Object.assign({}, cp.urls, { snapshot: cp.snapshot }) : cfg.urls);
+  renderHaUrls(cp ? cp.ha_camera : cfg.ha_camera, cp);
   refreshPreviewNow();
 
   if (entRes.ok) {
@@ -535,7 +628,7 @@ async function loadAll() {
 
 async function pollStatus() {
   try {
-    const r = await fetch("api/status");
+    const r = await fetch("api/status" + (pq() ? "?" + pq() : ""));
     const st = await r.json();
     const dot = document.getElementById("statusDot");
     const txt = document.getElementById("statusText");
@@ -598,32 +691,93 @@ function collectForm() {
 
 document.getElementById("saveBtn").addEventListener("click", async () => {
   collectForm();
-  const r = await fetch("api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(layout) });
+  const body = Object.assign({}, layout, { printer: currentId });
+  const r = await fetch("api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   if (r.ok) {
     setToast("Saved");
-    refreshPreviewNow();
+    await loadPrinters(currentId);
+    await loadConfig();
   } else {
     setToast("Save failed");
   }
 });
 document.getElementById("resetBtn").addEventListener("click", async () => {
   // Discard unsaved edits: reload the saved config.
-  const r = await fetch("api/config");
-  if (r.ok) {
-    const data = await r.json();
-    layout = data.layout;
-    populateForm();
-    renderUrls(data.urls);
-    setToast("Reset");
-    refreshPreviewNow();
-  }
+  await loadPrinters(currentId);
+  await loadConfig();
+  setToast("Reset");
 });
 
 document.addEventListener("input", (e) => {
-  if (e.target.closest && e.target.closest(".card")) refreshPreview();
+  if (e.target.closest && e.target.closest(".card") && e.target.id !== "printerDialogName") refreshPreview();
 });
 document.addEventListener("change", (e) => {
-  if (e.target.closest && e.target.closest(".card")) refreshPreview();
+  if (e.target.closest && e.target.closest(".card") && e.target.id !== "printerDialogName") refreshPreview();
+});
+
+// ----- printer management -----
+const dlg = document.getElementById("printerDialog");
+let dlgMode = "add";
+
+function openPrinterDialog(mode) {
+  dlgMode = mode;
+  document.getElementById("printerDialogTitle").textContent = mode === "add" ? "Add Printer" : "Rename Printer";
+  document.getElementById("printerDialogOk").textContent = mode === "add" ? "Add" : "Rename";
+  const inp = document.getElementById("printerDialogName");
+  const cp = currentPrinter();
+  inp.value = mode === "rename" && cp ? (cp.name || "") : "";
+  document.getElementById("printerDialogErr").textContent = "";
+  dlg.showModal();
+  inp.focus();
+}
+
+document.getElementById("addPrinterBtn").addEventListener("click", () => openPrinterDialog("add"));
+document.getElementById("renamePrinterBtn").addEventListener("click", () => openPrinterDialog("rename"));
+document.getElementById("printerDialogCancel").addEventListener("click", () => dlg.close());
+document.getElementById("printerForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = document.getElementById("printerDialogName").value.trim();
+  const err = document.getElementById("printerDialogErr");
+  if (!name) { err.textContent = "Enter a name."; return; }
+  let r;
+  if (dlgMode === "add") {
+    r = await fetch("api/printers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
+  } else {
+    r = await fetch("api/printers/" + encodeURIComponent(currentId), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
+  }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { err.textContent = data.error || "Failed."; return; }
+  dlg.close();
+  const newId = dlgMode === "add" && data.printer ? data.printer.id : currentId;
+  await loadPrinters(newId);
+  await loadConfig();
+  setToast(dlgMode === "add" ? "Printer added" : "Renamed");
+});
+
+document.getElementById("deletePrinterBtn").addEventListener("click", async () => {
+  const cp = currentPrinter();
+  if (!cp || printers.length <= 1) return;
+  if (!confirm("Delete " + (cp.name || cp.id) + "?")) return;
+  const r = await fetch("api/printers/" + encodeURIComponent(cp.id), { method: "DELETE" });
+  if (!r.ok) { setToast("Delete failed"); return; }
+  currentId = null;
+  await loadPrinters();
+  await loadConfig();
+  setToast("Deleted");
+});
+
+document.getElementById("testCameraBtn").addEventListener("click", async () => {
+  const src = document.getElementById("cameraSource").value.trim();
+  setToast("Testing…");
+  try {
+    const r = await fetch("api/printers/" + encodeURIComponent(currentId || "test") + "/test", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ camera_source: src }),
+    });
+    const d = await r.json();
+    setToast(d.ok ? "Camera OK · " + d.width + "×" + d.height : "Camera failed");
+  } catch (e) {
+    setToast("Camera failed");
+  }
 });
 
 loadAll();

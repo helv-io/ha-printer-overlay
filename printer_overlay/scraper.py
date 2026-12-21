@@ -2,6 +2,7 @@
 """Telemetry scraper, Pillow RGBA multi-zone HUD renderer, M3U server, and Ingress UI backend."""
 
 import copy
+import re
 import io
 import json
 import os
@@ -10,12 +11,17 @@ import threading
 import time
 import socket
 import urllib.request
+import urllib.error
 from urllib.parse import urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from PIL import Image, ImageDraw, ImageFont
 
 OPTIONS_PATH = "/data/options.json"
 LAYOUT_PATH = "/data/layout.json"
+PRINTERS_PATH = "/data/printers.json"
+GO2RTC_CONFIG_PATH = "/tmp/go2rtc.yaml"
+GO2RTC_API = "http://127.0.0.1:1988"
+STREAM_PREFIX = "printer_overlay_"
 INDEX_PATH = "/app/index.html"
 OVERLAY_PNG_PATH = "/tmp/overlay.png"
 SUPERVISOR_API = "http://supervisor/core/api/states"
@@ -38,13 +44,20 @@ FONT_REG_PATH = "/usr/share/fonts/dejavu/DejaVuSans.ttf"
 
 state_lock = threading.Lock()
 render_cond = threading.Condition(state_lock)
-latest_state = {
-    "png": b"",
-    "slots": {s: "" for s in SLOTS},
-    "progress_pct": None,
-    "updated_at": 0.0,
-    "version": 0,
-}
+def new_state():
+    return {
+        "png": b"",
+        "slots": {s: "" for s in SLOTS},
+        "progress_pct": None,
+        "updated_at": 0.0,
+        "version": 0,
+    }
+
+
+latest_state = new_state()
+# Per-printer render state, keyed by printer id. latest_state mirrors the default printer.
+printer_states = {}
+printers_lock = threading.RLock()
 
 
 def load_options():
@@ -175,28 +188,355 @@ def parse_hex_color(value, default):
         return tuple(int(v[i:i + 2], 16) for i in (0, 2, 4))
 
 
-def load_layout():
+# ---------------------------------------------------------------------------
+# Multi-printer store (/data/printers.json)
+#
+# printers.json: {"version": 2, "printers": [ {"id": ..., "name": ..., <layout fields>}, ... ]}
+# Order matters: the first printer is the default. The legacy stream name
+# (stream_name option, default "printer_overlay") and /snapshot.jpg always point
+# at the default printer. Each printer also has its own stream
+# "printer_overlay_<id>" and still "/snapshot/<id>.jpg".
+# ---------------------------------------------------------------------------
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+META_KEYS = ("id", "name")
+
+
+def slugify(value):
+    s = re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")
+    return s[:40].strip("-")
+
+
+def overlay_path(printer_id):
+    return f"/tmp/overlay_{printer_id}.png"
+
+
+def legacy_stream_name():
+    name = str(load_options().get("stream_name", "printer_overlay") or "").strip() or "printer_overlay"
+    return name
+
+
+def _read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _write_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def _legacy_layout():
+    """The v0.3.x single-printer layout: saved layout.json, else App options."""
     opts = load_options()
-    if os.path.exists(LAYOUT_PATH):
-        try:
-            with open(LAYOUT_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict) and "items" in data:
-                # Keep stream_name synced with options.json (go2rtc reads options.json)
-                data["stream_name"] = opts.get("stream_name", data.get("stream_name", "printer_overlay"))
-                return data
-        except Exception:
-            pass
-    layout = default_layout_from_options(opts)
-    save_layout(layout)
-    return layout
+    data = _read_json(LAYOUT_PATH)
+    if isinstance(data, dict) and "items" in data:
+        data["stream_name"] = opts.get("stream_name", data.get("stream_name", "printer_overlay"))
+        base = default_layout_from_options(opts)
+        for k, v in base.items():
+            data.setdefault(k, v)
+        return data
+    return default_layout_from_options(opts)
+
+
+def _unique_id(base, taken):
+    base = slugify(base) or "printer"
+    if base in ("printer_overlay",):
+        base = "printer"
+    cand, n = base, 2
+    while cand in taken:
+        cand = f"{base}-{n}"
+        n += 1
+    return cand
+
+
+def _migrate_if_needed():
+    data = _read_json(PRINTERS_PATH)
+    if isinstance(data, dict) and isinstance(data.get("printers"), list) and data["printers"]:
+        return data
+    layout = _legacy_layout()
+    name = str(layout.get("channel_name") or "3D Printer").strip() or "3D Printer"
+    printer = dict(layout)
+    printer["id"] = _unique_id(name, set())
+    printer["name"] = name
+    data = {"version": 2, "printers": [printer]}
+    _write_json(PRINTERS_PATH, data)
+    src = "layout.json" if os.path.exists(LAYOUT_PATH) else "App options"
+    print(f"[scraper] migrated single-printer config from {src} to printers.json (id={printer['id']})", flush=True)
+    return data
+
+
+def list_printers():
+    with printers_lock:
+        data = _migrate_if_needed()
+        return [copy.deepcopy(p) for p in data["printers"] if isinstance(p, dict) and p.get("id")]
+
+
+def default_printer_id():
+    printers = list_printers()
+    return printers[0]["id"] if printers else ""
+
+
+def get_printer(printer_id):
+    for p in list_printers():
+        if p["id"] == printer_id:
+            return p
+    return None
+
+
+def resolve_printer(printer_id):
+    """Printer by id, or the default printer when printer_id is empty/None."""
+    if not printer_id:
+        printers = list_printers()
+        return printers[0] if printers else None
+    return get_printer(printer_id)
+
+
+def _sync_legacy_layout(printers):
+    """Keep layout.json equal to the default printer so a downgrade keeps working."""
+    if not printers:
+        return
+    legacy = {k: v for k, v in printers[0].items() if k not in META_KEYS}
+    try:
+        _write_json(LAYOUT_PATH, legacy)
+    except Exception as e:
+        print(f"[scraper] could not sync layout.json: {e}", file=sys.stderr, flush=True)
+
+
+def _save_printers(printers):
+    _write_json(PRINTERS_PATH, {"version": 2, "printers": printers})
+    _sync_legacy_layout(printers)
+
+
+def stream_name_for(printer_id):
+    return STREAM_PREFIX + printer_id
+
+
+def load_layout():
+    """Legacy accessor: the default printer's layout."""
+    p = resolve_printer(None)
+    if p is None:
+        return _legacy_layout()
+    return {k: v for k, v in p.items() if k not in META_KEYS}
 
 
 def save_layout(layout):
-    tmp = LAYOUT_PATH + ".tmp"
+    """Legacy accessor: save onto the default printer."""
+    with printers_lock:
+        printers = list_printers()
+        if not printers:
+            return
+        cur = printers[0]
+        for k, v in layout.items():
+            if k not in META_KEYS:
+                cur[k] = v
+        _save_printers(printers)
+
+
+class PrinterError(Exception):
+    def __init__(self, message, code=400):
+        super().__init__(message)
+        self.code = code
+
+
+def add_printer(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    with printers_lock:
+        printers = list_printers()
+        taken = {p["id"] for p in printers}
+        name = str(payload.get("name") or "").strip() or f"Printer {len(printers) + 1}"
+        req_id = str(payload.get("id") or "").strip().lower()
+        if req_id:
+            if not SLUG_RE.match(req_id):
+                raise PrinterError("id must be 1-40 chars: a-z, 0-9, '-' or '_'")
+            if req_id in taken:
+                raise PrinterError(f"id '{req_id}' already exists", 409)
+            pid = req_id
+        else:
+            pid = _unique_id(name, taken)
+        # Start from the App option defaults, then copy look settings from the default printer.
+        base = default_layout_from_options(load_options())
+        if printers and payload.get("copy_style", True):
+            src = printers[0]
+            for k in src:
+                if k in META_KEYS or k in ("camera_source", "items", "channel_name", "progress_entity", "stage_entity"):
+                    continue
+                base[k] = copy.deepcopy(src[k])
+        if payload.get("copy_from"):
+            src = next((p for p in printers if p["id"] == payload["copy_from"]), None)
+            if src is None:
+                raise PrinterError("copy_from printer not found", 404)
+            base = {k: copy.deepcopy(v) for k, v in src.items() if k not in META_KEYS}
+        incoming = payload.get("layout") if isinstance(payload.get("layout"), dict) else payload
+        merge_layout(base, {k: v for k, v in incoming.items() if k not in META_KEYS + ("copy_from", "copy_style")})
+        if "camera_source" not in incoming and not payload.get("copy_from"):
+            base["camera_source"] = str(payload.get("camera_source") or "").strip()
+        if "items" not in incoming and not payload.get("copy_from"):
+            # Blank telemetry for a new printer; the user maps its own sensors.
+            # Use the default printer's item rows as the template.
+            if printers and printers[0].get("items"):
+                base["items"] = copy.deepcopy(printers[0]["items"])
+            for it in base.get("items", []):
+                it["entity"] = ""
+                it["target_entity"] = ""
+            base["progress_entity"] = ""
+            base["stage_entity"] = ""
+        base["channel_name"] = str(incoming.get("channel_name") or name).strip() or name
+        printer = dict(base)
+        printer["id"] = pid
+        printer["name"] = name
+        printers.append(printer)
+        _save_printers(printers)
+        return copy.deepcopy(printer)
+
+
+def update_printer(printer_id, payload):
+    payload = payload if isinstance(payload, dict) else {}
+    with printers_lock:
+        printers = list_printers()
+        idx = next((i for i, p in enumerate(printers) if p["id"] == printer_id), None)
+        if idx is None:
+            raise PrinterError("printer not found", 404)
+        cur = printers[idx]
+        incoming = dict(payload)
+        if isinstance(payload.get("layout"), dict):
+            incoming.update(payload["layout"])
+        merge_layout(cur, {k: v for k, v in incoming.items() if k not in META_KEYS + ("layout",)})
+        if "name" in payload:
+            name = str(payload.get("name") or "").strip()
+            if name:
+                cur["name"] = name
+        printers[idx] = cur
+        _save_printers(printers)
+        return copy.deepcopy(cur)
+
+
+def delete_printer(printer_id):
+    with printers_lock:
+        printers = list_printers()
+        if not any(p["id"] == printer_id for p in printers):
+            raise PrinterError("printer not found", 404)
+        if len(printers) <= 1:
+            raise PrinterError("cannot delete the last printer", 409)
+        printers = [p for p in printers if p["id"] != printer_id]
+        _save_printers(printers)
+    with render_cond:
+        printer_states.pop(printer_id, None)
+    try:
+        os.remove(overlay_path(printer_id))
+    except OSError:
+        pass
+    # The default may have changed; refresh the legacy overlay mirror.
+    return printers
+
+
+def reorder_printers(order):
+    with printers_lock:
+        printers = list_printers()
+        ids = [p["id"] for p in printers]
+        if not isinstance(order, list) or sorted(order) != sorted(ids):
+            raise PrinterError("order must list every printer id exactly once")
+        by_id = {p["id"]: p for p in printers}
+        printers = [by_id[i] for i in order]
+        _save_printers(printers)
+        return printers
+
+
+# ---------------------------------------------------------------------------
+# go2rtc config sync
+# ---------------------------------------------------------------------------
+
+_go2rtc_lock = threading.Lock()
+_go2rtc_applied = {"streams": None}
+
+
+def desired_go2rtc_streams():
+    printers = list_printers()
+    streams = {}
+    for p in printers:
+        streams[stream_name_for(p["id"])] = f"exec:/app/ffmpeg_wrapper.py {{output}} {p['id']}"
+    if printers:
+        alias_src = f"rtsp://127.0.0.1:8558/{stream_name_for(printers[0]['id'])}"
+        legacy = legacy_stream_name()
+        if legacy not in streams:
+            streams[legacy] = alias_src
+        if "printer_overlay" not in streams:
+            streams["printer_overlay"] = alias_src
+    return streams
+
+
+def write_go2rtc_config(streams=None):
+    streams = streams if streams is not None else desired_go2rtc_streams()
+    lines = [
+        "api:",
+        '  listen: ":1988"',
+        "rtsp:",
+        '  listen: ":8558"',
+        "webrtc:",
+        '  listen: ""',
+        "log:",
+        "  level: info",
+        "streams:",
+    ]
+    for name, src in streams.items():
+        lines.append(f"  {json.dumps(name)}:")
+        lines.append(f"    - {json.dumps(src)}")
+    tmp = GO2RTC_CONFIG_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(layout, f, indent=2)
-    os.replace(tmp, LAYOUT_PATH)
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, GO2RTC_CONFIG_PATH)
+
+
+def _go2rtc_request(method, path):
+    req = urllib.request.Request(GO2RTC_API + path, method=method)
+    with urllib.request.urlopen(req, timeout=4) as r:
+        return r.status, r.read()
+
+
+def sync_go2rtc(force=False):
+    """Write go2rtc config and, if the running streams differ, restart go2rtc so it reloads it.
+
+    go2rtc refuses exec sources added through its API, so a restart is the reliable way.
+    Unchanged stream sets never restart go2rtc.
+    """
+    with _go2rtc_lock:
+        desired = desired_go2rtc_streams()
+        write_go2rtc_config(desired)
+        try:
+            _, body = _go2rtc_request("GET", "/api/streams")
+            live = json.loads(body.decode("utf-8") or "{}") or {}
+        except Exception:
+            # go2rtc not up yet (startup): it will read the file we just wrote.
+            return False
+        live_src = {}
+        for name, info in live.items():
+            prods = (info or {}).get("producers") or []
+            live_src[name] = prods[0].get("url") if prods else None
+        if not force and live_src == desired:
+            return True
+        try:
+            _go2rtc_request("POST", "/api/restart")
+            print(f"[scraper] go2rtc restarting with streams: {', '.join(desired)}", flush=True)
+        except Exception as e:
+            # go2rtc drops the connection while it restarts; only report real failures.
+            if isinstance(e, urllib.error.HTTPError):
+                print(f"[scraper] go2rtc restart failed: {e}", file=sys.stderr, flush=True)
+        return True
+
+
+def go2rtc_watchdog():
+    """Re-apply streams if go2rtc restarted and lost API-created streams."""
+    while True:
+        time.sleep(10)
+        try:
+            sync_go2rtc()
+        except Exception as e:
+            print(f"[scraper] go2rtc sync error: {e}", file=sys.stderr, flush=True)
 
 
 def fetch_entity(entity_id, token):
@@ -352,7 +692,7 @@ def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
-def render_overlay(layout, token, publish=True):
+def render_overlay(layout, token, publish=True, printer_id=None):
     font_size = max(12, min(48, int(layout.get("font_size", 24))))
     box_opacity = max(0, min(100, int(layout.get("box_opacity", 68))))
     box_alpha = int(round(box_opacity * 2.55))
@@ -806,33 +1146,56 @@ def render_overlay(layout, token, publish=True):
         # Draft preview: never touch the live overlay, text files, or status.
         return png_bytes
 
-    tmp_png = OVERLAY_PNG_PATH + ".tmp"
+    if printer_id is None:
+        printer_id = default_printer_id()
+    png_path = overlay_path(printer_id)
+    tmp_png = png_path + ".tmp"
     with open(tmp_png, "wb") as f:
         f.write(png_bytes)
-    os.replace(tmp_png, OVERLAY_PNG_PATH)
+    os.replace(tmp_png, png_path)
+    if printer_id == default_printer_id():
+        # Legacy path kept for the default printer.
+        tmp_legacy = OVERLAY_PNG_PATH + ".tmp"
+        with open(tmp_legacy, "wb") as f:
+            f.write(png_bytes)
+        os.replace(tmp_legacy, OVERLAY_PNG_PATH)
 
     with render_cond:
-        latest_state["png"] = png_bytes
-        latest_state["slots"] = slot_texts
-        latest_state["progress_pct"] = prog_pct
-        latest_state["is_idle"] = is_idle
-        latest_state["stage"] = stage_raw
-        latest_state["updated_at"] = time.time()
-        latest_state["version"] += 1
+        st = printer_states.setdefault(printer_id, new_state())
+        st["png"] = png_bytes
+        st["slots"] = slot_texts
+        st["progress_pct"] = prog_pct
+        st["is_idle"] = is_idle
+        st["stage"] = stage_raw
+        st["updated_at"] = time.time()
+        st["version"] += 1
+        if printer_id == default_printer_id():
+            latest_state.update(st)
         render_cond.notify_all()
 
     return slot_texts, prog_pct
 
 
 def poll_loop(token):
+    next_due = {}
     while True:
-        layout = load_layout()
-        interval = max(1, int(layout.get("poll_interval", 5)))
-        try:
-            render_overlay(layout, token)
-        except Exception as e:
-            print(f"[scraper] poll error: {e}", file=sys.stderr, flush=True)
-        time.sleep(interval)
+        now = time.monotonic()
+        printers = list_printers()
+        ids = {p["id"] for p in printers}
+        for pid in list(next_due):
+            if pid not in ids:
+                next_due.pop(pid, None)
+        for p in printers:
+            pid = p["id"]
+            if now < next_due.get(pid, 0):
+                continue
+            interval = max(1, int(p.get("poll_interval", 5) or 5))
+            next_due[pid] = now + interval
+            try:
+                render_overlay(p, token, printer_id=pid)
+            except Exception as e:
+                print(f"[scraper] poll error ({pid}): {e}", file=sys.stderr, flush=True)
+        time.sleep(0.5)
 
 
 def get_go2rtc_streams():
@@ -1033,9 +1396,9 @@ class Handler(BaseHTTPRequestHandler):
         req_host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "127.0.0.1"
         return host_only(req_host.split(",")[0]) or "127.0.0.1"
 
-    def stream_urls(self, layout):
+    def stream_urls(self, layout, stream_name=None):
         host = self.resolve_host(layout)
-        stream_name = layout.get("stream_name", "printer_overlay")
+        stream_name = stream_name or layout.get("stream_name", "printer_overlay")
         return host, {
             "m3u": f"http://{host}:8098/printer.m3u",
             "hls": f"http://{host}:1988/api/stream.m3u8?src={stream_name}",
@@ -1043,13 +1406,141 @@ class Handler(BaseHTTPRequestHandler):
             "rtsp": f"rtsp://{host}:8558/{stream_name}",
         }
 
-    def ha_camera_urls(self, layout):
+    def ha_camera_urls(self, layout, stream_name=None, snapshot_path="snapshot.jpg"):
         host = internal_host(self.token)
-        stream_name = layout.get("stream_name", "printer_overlay")
+        stream_name = stream_name or layout.get("stream_name", "printer_overlay")
         return host, {
             "rtsp": f"rtsp://{host}:8558/{stream_name}",
-            "snapshot": f"http://{host}:8098/snapshot.jpg",
+            "snapshot": f"http://{host}:8098/{snapshot_path}",
         }
+
+    # ----- printer helpers -------------------------------------------------
+
+    def printer_view(self, p, printers):
+        """Public description of a printer with its URLs."""
+        pid = p["id"]
+        is_default = bool(printers) and printers[0]["id"] == pid
+        own_stream = stream_name_for(pid)
+        host, urls = self.stream_urls(p, own_stream)
+        ihost, ha = self.ha_camera_urls(p, own_stream, f"snapshot/{pid}.jpg")
+        out = {
+            "id": pid,
+            "name": p.get("name") or pid,
+            "default": is_default,
+            "stream": own_stream,
+            "layout": {k: v for k, v in p.items() if k not in META_KEYS},
+            "urls": urls,
+            "snapshot": f"http://{host}:8098/snapshot/{pid}.jpg",
+            "internal_host": ihost,
+            "ha_camera": ha,
+        }
+        if is_default:
+            legacy = legacy_stream_name()
+            out["legacy"] = {
+                "stream": legacy,
+                "rtsp": f"rtsp://{ihost}:8558/{legacy}",
+                "snapshot": f"http://{ihost}:8098/snapshot.jpg",
+            }
+        return out
+
+    def printers_payload(self):
+        printers = list_printers()
+        return {
+            "printers": [self.printer_view(p, printers) for p in printers],
+            "default": printers[0]["id"] if printers else "",
+            "legacy_stream": legacy_stream_name(),
+            "internal_host": internal_host(self.token),
+        }
+
+    def read_json_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            data = json.loads(body.decode("utf-8") or "{}")
+        except Exception:
+            raise PrinterError("invalid JSON")
+        return data if isinstance(data, dict) else {}
+
+    def query_params(self, query):
+        from urllib.parse import parse_qs
+        return {k: v[-1] for k, v in parse_qs(query).items()}
+
+    def overlay_bytes_for(self, pid):
+        with state_lock:
+            st = printer_states.get(pid) or {}
+            data = st.get("png", b"")
+        if not data:
+            try:
+                with open(overlay_path(pid), "rb") as f:
+                    data = f.read()
+            except OSError:
+                data = b""
+        return data
+
+    def compose_snapshot(self, printer, overlay_png):
+        raw_bytes = fetch_camera_snapshot(printer.get("camera_source") or "", self.token)
+        base = Image.open(io.BytesIO(raw_bytes))
+        base.load()
+        base = base.convert("RGBA")
+        if overlay_png:
+            ov = Image.open(io.BytesIO(overlay_png)).convert("RGBA")
+            if ov.size != base.size:
+                ov = ov.resize(base.size, Image.Resampling.LANCZOS)
+            base = Image.alpha_composite(base, ov)
+        out = io.BytesIO()
+        base.convert("RGB").save(out, format="JPEG", quality=88)
+        return out.getvalue()
+
+    def serve_snapshot(self, printer_id):
+        # Lightweight still for Home Assistant camera thumbnails: one JPEG from the source
+        # camera with the current overlay composited. Never starts the ffmpeg encoder.
+        printer = resolve_printer(printer_id)
+        if printer is None:
+            self.send_bytes(404, "text/plain; charset=utf-8", b"printer not found\n")
+            return
+        pid = printer["id"]
+        try:
+            ov = self.overlay_bytes_for(pid)
+            if not ov:
+                try:
+                    ov = render_overlay(printer, self.token, publish=False)
+                except Exception:
+                    ov = b""
+            jpeg = self.compose_snapshot(printer, ov)
+        except Exception as e:
+            self.send_bytes(502, "text/plain; charset=utf-8", f"camera unavailable: {e}\n".encode("utf-8"))
+            return
+        self.send_bytes(200, "image/jpeg", jpeg)
+
+    def after_printers_changed(self, rerender=None):
+        sync_go2rtc()
+        if rerender:
+            p = get_printer(rerender)
+            if p:
+                try:
+                    render_overlay(p, self.token, printer_id=p["id"])
+                except Exception as e:
+                    print(f"[scraper] render error ({p['id']}): {e}", file=sys.stderr, flush=True)
+        # Default printer may have changed: refresh the legacy mirror overlay.
+        d = resolve_printer(None)
+        if d and d["id"] != rerender:
+            try:
+                render_overlay(d, self.token, printer_id=d["id"])
+            except Exception:
+                pass
+
+    @staticmethod
+    def split_printer_path(path):
+        """Return (pid, tail) for /api/printers/<pid>[/<tail>] or None."""
+        from urllib.parse import unquote
+        parts = [unquote(x) for x in path.strip("/").split("/")]
+        if len(parts) < 2 or parts[0] != "api" or parts[1] != "printers":
+            return None
+        if len(parts) == 2:
+            return "", ""
+        return parts[2], "/".join(parts[3:])
+
+    # ----- GET -------------------------------------------------------------
 
     def do_GET(self):
         raw_path = self.path
@@ -1061,37 +1552,53 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path in ("/printer.m3u", "/playlist.m3u"):
-            layout = load_layout()
-            host = self.resolve_host(layout)
-            stream_name = layout.get("stream_name", "printer_overlay")
-            channel_name = layout.get("channel_name", "3D Printer")
-            if "format=mjpeg" in query:
-                stream_url = f"http://{host}:1988/api/stream.mjpeg?src={stream_name}"
-            else:
-                stream_url = f"http://{host}:1988/api/stream.m3u8?src={stream_name}"
-            body = (
-                "#EXTM3U\n"
-                f'#EXTINF:-1 tvg-id="printer" tvg-name="{channel_name}" group-title="Cameras",{channel_name}\n'
-                f"{stream_url}\n"
-            ).encode("utf-8")
+            printers = list_printers()
+            mjpeg = "format=mjpeg" in query
+            lines = ["#EXTM3U"]
+            for i, p in enumerate(printers):
+                host = self.resolve_host(p)
+                # The default printer keeps the legacy stream name in the playlist.
+                stream = legacy_stream_name() if i == 0 else stream_name_for(p["id"])
+                if mjpeg:
+                    stream_url = f"http://{host}:1988/api/stream.mjpeg?src={stream}"
+                else:
+                    stream_url = f"http://{host}:1988/api/stream.m3u8?src={stream}"
+                channel = str(p.get("channel_name") or p.get("name") or p["id"]).replace('"', "'")
+                tvg = "printer" if i == 0 else f"printer_{p['id']}"
+                lines.append(f'#EXTINF:-1 tvg-id="{tvg}" tvg-name="{channel}" group-title="Cameras",{channel}')
+                lines.append(stream_url)
+            body = ("\n".join(lines) + "\n").encode("utf-8")
             self.send_bytes(200, "audio/x-mpegurl; charset=utf-8", body)
             return
 
         if path == "/overlay.png":
-            with state_lock:
-                data = latest_state["png"]
-            self.send_bytes(200, "image/png", data)
+            self.send_bytes(200, "image/png", self.overlay_bytes_for(default_printer_id()))
             return
 
-        if path == "/overlay.pngpipe":
+        if path.startswith("/overlay/") and path.endswith(".png"):
+            from urllib.parse import unquote
+            pid = unquote(path[len("/overlay/"):-4])
+            if get_printer(pid) is None:
+                self.send_error(404)
+                return
+            self.send_bytes(200, "image/png", self.overlay_bytes_for(pid))
+            return
+
+        if path == "/overlay.pngpipe" or (path.startswith("/overlay/") and path.endswith(".pngpipe")):
+            pid = default_printer_id()
+            if path != "/overlay.pngpipe":
+                from urllib.parse import unquote
+                pid = unquote(path[len("/overlay/"):-len(".pngpipe")])
+                if get_printer(pid) is None:
+                    self.send_error(404)
+                    return
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             try:
                 # Send 2 frames immediately so ffmpeg image2pipe finishes probing in <50ms
-                with state_lock:
-                    init_data = latest_state["png"]
+                init_data = self.overlay_bytes_for(pid)
                 if init_data:
                     self.wfile.write(init_data)
                     self.wfile.write(init_data)
@@ -1099,8 +1606,7 @@ class Handler(BaseHTTPRequestHandler):
                 while True:
                     with render_cond:
                         render_cond.wait(timeout=1.0)
-                    with state_lock:
-                        data = latest_state["png"]
+                    data = self.overlay_bytes_for(pid)
                     if data:
                         self.wfile.write(data)
                         self.wfile.flush()
@@ -1108,11 +1614,47 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
 
+        if path == "/api/printers":
+            self.send_json(200, self.printers_payload())
+            return
+
+        pp = self.split_printer_path(path)
+        if pp and pp[0]:
+            pid, tail = pp
+            p = get_printer(pid)
+            if p is None:
+                self.send_json(404, {"error": "printer not found"})
+                return
+            if tail == "":
+                self.send_json(200, self.printer_view(p, list_printers()))
+                return
+            if tail == "preview.jpg":
+                try:
+                    self.send_bytes(200, "image/jpeg", self.compose_snapshot(p, self.overlay_bytes_for(pid)))
+                except Exception as e:
+                    self.send_json(502, {"error": str(e)})
+                return
+            self.send_error(404)
+            return
+
         if path == "/api/config":
-            layout = load_layout()
-            host, urls = self.stream_urls(layout)
-            ihost, ha_urls = self.ha_camera_urls(layout)
-            self.send_json(200, {"layout": layout, "stream_host": host, "urls": urls, "internal_host": ihost, "ha_camera": ha_urls})
+            q = self.query_params(query)
+            printer = resolve_printer(q.get("printer"))
+            if printer is None:
+                self.send_json(404, {"error": "printer not found"})
+                return
+            printers = list_printers()
+            layout = {k: v for k, v in printer.items() if k not in META_KEYS}
+            view = self.printer_view(printer, printers)
+            host, urls = self.stream_urls(layout, legacy_stream_name() if view["default"] else view["stream"])
+            self.send_json(200, {
+                "layout": layout,
+                "printer": {"id": printer["id"], "name": printer.get("name"), "default": view["default"]},
+                "stream_host": host,
+                "urls": urls,
+                "internal_host": view["internal_host"],
+                "ha_camera": view["ha_camera"],
+            })
             return
 
         if path == "/api/entities":
@@ -1124,128 +1666,232 @@ class Handler(BaseHTTPRequestHandler):
 
         if path in ("/api/status", "/health"):
             streams = get_go2rtc_streams()
-            layout = load_layout()
-            sname = layout.get("stream_name", "printer_overlay")
-            sinfo = streams.get(sname) or {}
-            consumers = sinfo.get("consumers") or []
-            producers = sinfo.get("producers") or []
-            active_transcoding = any(bool(p.get("medias")) for p in producers)
+            q = self.query_params(query)
+            printer = resolve_printer(q.get("printer"))
+            if printer is None:
+                self.send_json(404, {"error": "printer not found"})
+                return
+            printers = list_printers()
+            layout = printer
+
+            def stream_stat(name):
+                sinfo = streams.get(name) or {}
+                consumers = sinfo.get("consumers") or []
+                producers = sinfo.get("producers") or []
+                return len(consumers), any(bool(pr.get("medias")) for pr in producers)
+
+            own = stream_name_for(printer["id"])
+            n_cons, active = stream_stat(own)
+            if printer["id"] == printers[0]["id"]:
+                c2, a2 = stream_stat(legacy_stream_name())
+                n_cons += c2
+                active = active or a2
             with state_lock:
+                st = printer_states.get(printer["id"]) or new_state()
                 payload = {
-                    "updated_at": latest_state["updated_at"],
-                    "progress_pct": latest_state["progress_pct"],
-                    "slots": latest_state["slots"],
-                    "active_transcoding": active_transcoding,
-                    "consumers": len(consumers),
-                    "is_idle": latest_state.get("is_idle", False),
-                    "stage": latest_state.get("stage", ""),
+                    "updated_at": st["updated_at"],
+                    "progress_pct": st["progress_pct"],
+                    "slots": st["slots"],
+                    "active_transcoding": active,
+                    "consumers": n_cons,
+                    "is_idle": st.get("is_idle", False),
+                    "stage": st.get("stage", ""),
                 }
-            host, urls = self.stream_urls(layout)
+            payload["printer"] = printer["id"]
+            payload["printers"] = [
+                {"id": p["id"], "name": p.get("name"), "stream": stream_name_for(p["id"]),
+                 "consumers": stream_stat(stream_name_for(p["id"]))[0]}
+                for p in printers
+            ]
+            payload["streams"] = sorted(streams.keys())
+            host, urls = self.stream_urls(layout, own)
             payload["stream_host"] = host
             payload["urls"] = urls
             self.send_json(200, payload)
             return
 
         if path == "/snapshot.jpg":
-            # Lightweight still for Home Assistant camera thumbnails: one JPEG from the source
-            # camera with the current overlay composited. Never starts the ffmpeg encoder.
-            layout = load_layout()
-            try:
-                raw_bytes = fetch_camera_snapshot(layout.get("camera_source", "camera.bambu_p1s_camera"), self.token)
-                base = Image.open(io.BytesIO(raw_bytes))
-                base.load()
-            except Exception as e:
-                self.send_bytes(502, "text/plain; charset=utf-8", f"camera unavailable: {e}\n".encode("utf-8"))
-                return
-            try:
-                base = base.convert("RGBA")
-                with state_lock:
-                    ov_bytes = latest_state["png"]
-                if not ov_bytes and os.path.exists(OVERLAY_PNG_PATH):
-                    with open(OVERLAY_PNG_PATH, "rb") as f:
-                        ov_bytes = f.read()
-                if ov_bytes:
-                    ov = Image.open(io.BytesIO(ov_bytes)).convert("RGBA")
-                    if ov.size != base.size:
-                        ov = ov.resize(base.size, Image.Resampling.LANCZOS)
-                    base = Image.alpha_composite(base, ov)
-                out = io.BytesIO()
-                base.convert("RGB").save(out, format="JPEG", quality=88)
-                self.send_bytes(200, "image/jpeg", out.getvalue())
-            except Exception as e:
-                self.send_bytes(503, "text/plain; charset=utf-8", f"snapshot failed: {e}\n".encode("utf-8"))
+            self.serve_snapshot(None)
+            return
+
+        if path.startswith("/snapshot/") and path.endswith(".jpg"):
+            from urllib.parse import unquote
+            self.serve_snapshot(unquote(path[len("/snapshot/"):-4]))
             return
 
         if path == "/api/preview.jpg":
-            layout = load_layout()
+            q = self.query_params(query)
+            printer = resolve_printer(q.get("printer"))
+            if printer is None:
+                self.send_json(404, {"error": "printer not found"})
+                return
             try:
-                raw_bytes = fetch_camera_snapshot(layout.get("camera_source", "camera.bambu_p1s_camera"), self.token)
-                base = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
-                with state_lock:
-                    ov_bytes = latest_state["png"]
-                if ov_bytes:
-                    ov = Image.open(io.BytesIO(ov_bytes)).convert("RGBA")
-                    if ov.size != base.size:
-                        ov = ov.resize(base.size, Image.Resampling.LANCZOS)
-                    base = Image.alpha_composite(base, ov)
-                out = io.BytesIO()
-                base.convert("RGB").save(out, format="JPEG", quality=88)
-                self.send_bytes(200, "image/jpeg", out.getvalue())
+                self.send_bytes(200, "image/jpeg", self.compose_snapshot(printer, self.overlay_bytes_for(printer["id"])))
             except Exception as e:
                 self.send_json(502, {"error": str(e)})
             return
 
         self.send_error(404)
 
+    # ----- POST ------------------------------------------------------------
+
     def do_POST(self):
-        path = self.path.split("?", 1)[0]
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length > 0 else b"{}"
+        path, _, query = self.path.partition("?")
+        try:
+            incoming = self.read_json_body()
+        except PrinterError as e:
+            self.send_json(400, {"error": str(e)})
+            return
+        q = self.query_params(query)
+
+        if path == "/api/printers":
+            try:
+                p = add_printer(incoming)
+            except PrinterError as e:
+                self.send_json(e.code, {"error": str(e)})
+                return
+            self.after_printers_changed(p["id"])
+            self.send_json(201, {"ok": True, "printer": self.printer_view(p, list_printers()), **self.printers_payload()})
+            return
+
+        if path == "/api/printers/order":
+            try:
+                reorder_printers(incoming.get("order"))
+            except PrinterError as e:
+                self.send_json(e.code, {"error": str(e)})
+                return
+            self.after_printers_changed()
+            self.send_json(200, {"ok": True, **self.printers_payload()})
+            return
+
+        pp = self.split_printer_path(path)
+        if pp and pp[0]:
+            pid, tail = pp
+            if tail == "":
+                self.update_printer_request(pid, incoming)
+                return
+            if tail == "test":
+                self.test_printer(pid, incoming)
+                return
+            if tail == "preview.jpg":
+                self.draft_preview(pid, incoming)
+                return
+            self.send_error(404)
+            return
 
         if path == "/api/preview.jpg":
-            # Draft preview: merge over the saved layout without saving or touching the live overlay.
-            try:
-                incoming = json.loads(body.decode("utf-8") or "{}")
-                if not isinstance(incoming, dict):
-                    incoming = {}
-                if isinstance(incoming.get("layout"), dict):
-                    incoming = incoming["layout"]
-                draft = merge_layout(copy.deepcopy(load_layout()), incoming)
-                overlay = Image.open(io.BytesIO(render_overlay(draft, self.token, publish=False))).convert("RGBA")
-                raw_bytes = fetch_camera_snapshot(draft.get("camera_source", "camera.bambu_p1s_camera"), self.token)
-                base = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
-                if overlay.size != base.size:
-                    overlay = overlay.resize(base.size, Image.Resampling.LANCZOS)
-                base = Image.alpha_composite(base, overlay)
-                out = io.BytesIO()
-                base.convert("RGB").save(out, format="JPEG", quality=88)
-                self.send_bytes(200, "image/jpeg", out.getvalue())
-            except Exception as e:
-                self.send_json(502, {"error": str(e)})
+            pid = incoming.get("printer") or q.get("printer")
+            self.draft_preview(pid, incoming)
             return
 
         if path == "/api/config":
+            pid = incoming.get("printer") if isinstance(incoming.get("printer"), str) else q.get("printer")
+            printer = resolve_printer(pid)
+            if printer is None:
+                self.send_json(404, {"error": "printer not found"})
+                return
             try:
-                incoming = json.loads(body.decode("utf-8"))
-                current = load_layout()
-                # Merge safely
-                merge_layout(current, incoming)
-                save_layout(current)
-                render_overlay(current, self.token)
-                self.send_json(200, {"ok": True, "layout": current})
+                current = update_printer(printer["id"], incoming)
+                self.after_printers_changed(current["id"])
+                self.send_json(200, {"ok": True, "layout": {k: v for k, v in current.items() if k not in META_KEYS},
+                                     "printer": {"id": current["id"], "name": current.get("name")}})
+            except PrinterError as e:
+                self.send_json(e.code, {"error": str(e)})
             except Exception as e:
                 self.send_json(400, {"error": str(e)})
             return
 
         if path == "/api/reset":
-            opts = load_options()
-            layout = default_layout_from_options(opts)
-            save_layout(layout)
-            render_overlay(layout, self.token)
-            self.send_json(200, {"ok": True, "layout": layout})
+            pid = incoming.get("printer") or q.get("printer")
+            printer = resolve_printer(pid)
+            if printer is None:
+                self.send_json(404, {"error": "printer not found"})
+                return
+            layout = default_layout_from_options(load_options())
+            current = update_printer(printer["id"], layout)
+            self.after_printers_changed(current["id"])
+            self.send_json(200, {"ok": True, "layout": {k: v for k, v in current.items() if k not in META_KEYS}})
             return
 
         self.send_error(404)
+
+    def do_PUT(self):
+        self.do_printer_write()
+
+    def do_PATCH(self):
+        self.do_printer_write()
+
+    def do_printer_write(self):
+        path = self.path.split("?", 1)[0]
+        pp = self.split_printer_path(path)
+        if not (pp and pp[0] and pp[1] == ""):
+            self.send_error(404)
+            return
+        try:
+            incoming = self.read_json_body()
+        except PrinterError as e:
+            self.send_json(400, {"error": str(e)})
+            return
+        self.update_printer_request(pp[0], incoming)
+
+    def do_DELETE(self):
+        path = self.path.split("?", 1)[0]
+        pp = self.split_printer_path(path)
+        if not (pp and pp[0] and pp[1] == ""):
+            self.send_error(404)
+            return
+        try:
+            delete_printer(pp[0])
+        except PrinterError as e:
+            self.send_json(e.code, {"error": str(e)})
+            return
+        self.after_printers_changed()
+        self.send_json(200, {"ok": True, **self.printers_payload()})
+
+    def update_printer_request(self, pid, incoming):
+        try:
+            p = update_printer(pid, incoming)
+        except PrinterError as e:
+            self.send_json(e.code, {"error": str(e)})
+            return
+        except Exception as e:
+            self.send_json(400, {"error": str(e)})
+            return
+        self.after_printers_changed(p["id"])
+        self.send_json(200, {"ok": True, "printer": self.printer_view(p, list_printers()), **self.printers_payload()})
+
+    def test_printer(self, pid, incoming):
+        """Check that a printer's camera (or a draft camera_source) returns an image."""
+        p = get_printer(pid) if pid != "test" else None
+        src = str(incoming.get("camera_source") or (p or {}).get("camera_source") or "").strip()
+        if pid != "test" and p is None:
+            self.send_json(404, {"error": "printer not found"})
+            return
+        if not src:
+            self.send_json(400, {"ok": False, "error": "no camera source"})
+            return
+        try:
+            raw = fetch_camera_snapshot(src, self.token)
+            img = Image.open(io.BytesIO(raw))
+            img.load()
+            self.send_json(200, {"ok": True, "camera_source": src, "width": img.size[0], "height": img.size[1], "bytes": len(raw)})
+        except Exception as e:
+            self.send_json(502, {"ok": False, "camera_source": src, "error": str(e)})
+
+    def draft_preview(self, pid, incoming):
+        # Draft preview: merge over the saved layout without saving or touching the live overlay.
+        try:
+            if isinstance(incoming.get("layout"), dict):
+                incoming = dict(incoming["layout"], printer=incoming.get("printer"))
+            printer = resolve_printer(pid if isinstance(pid, str) else None)
+            if printer is None:
+                self.send_json(404, {"error": "printer not found"})
+                return
+            draft = merge_layout(copy.deepcopy(printer), {k: v for k, v in incoming.items() if k not in META_KEYS + ("printer",)})
+            overlay = render_overlay(draft, self.token, publish=False)
+            self.send_bytes(200, "image/jpeg", self.compose_snapshot(draft, overlay))
+        except Exception as e:
+            self.send_json(502, {"error": str(e)})
 
     def log_message(self, fmt, *args):
         pass
@@ -1254,13 +1900,23 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     token = os.environ.get("SUPERVISOR_TOKEN", "")
     Handler.token = token
-    layout = load_layout()
-    slots, pct = render_overlay(layout, token)
-    print(f"[scraper] initial overlay rendered (progress={pct}%, bar={layout.get('progress_bar_side')})", flush=True)
+    if "--write-go2rtc-config" in sys.argv:
+        write_go2rtc_config()
+        return
+    printers = list_printers()
+    write_go2rtc_config()
+    for p in printers:
+        try:
+            render_overlay(p, token, printer_id=p["id"])
+        except Exception as e:
+            print(f"[scraper] initial render error ({p['id']}): {e}", file=sys.stderr, flush=True)
+    print(f"[scraper] {len(printers)} printer(s): " + ", ".join(f"{p['id']} ({stream_name_for(p['id'])})" for p in printers), flush=True)
+    print("[scraper] initial overlay rendered", flush=True)
 
     threading.Thread(target=poll_loop, args=(token,), daemon=True).start()
+    threading.Thread(target=go2rtc_watchdog, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
-    print(f"[scraper] serving Ingress UI, M3U, and PNG pipe on :{HTTP_PORT}", flush=True)
+    print(f"[scraper] serving Ingress UI, M3U, snapshots, and PNG pipe on :{HTTP_PORT}", flush=True)
     server.serve_forever()
 
 
