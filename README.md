@@ -58,6 +58,20 @@ Overlay items and slots can also be edited in the Web UI, which previews unsaved
 
 Stream URLs default to Home Assistant's Local network URL, falling back to the host's LAN address; set `public_host` to override.
 
+## Expose as a Home Assistant Camera
+
+Create a native `camera.*` entity with the built-in **Generic Camera** integration:
+
+1. In Home Assistant, go to **Settings → Devices & Services → Add Integration → Generic Camera**.
+2. Enter:
+   - **Still Image URL**: `http://<app-hostname>:8098/snapshot.jpg`
+   - **Stream Source URL**: `rtsp://<app-hostname>:8558/printer_overlay`
+3. Leave username and password blank, keep RTSP transport on **TCP**, and submit. Home Assistant's built-in `go2rtc` serves the stream as WebRTC.
+
+Copy the exact URLs from **Add to Home Assistant** in the App's Web UI. `<app-hostname>` is the App's internal container hostname: `local-printer-overlay` for a local install, `<repo-hash>-printer-overlay` when installed from a repository. Prefer it over `127.0.0.1`: it stays on Home Assistant's Docker network and keeps working if the App's host ports are unmapped.
+
+`/snapshot.jpg` (port 8098) returns one camera frame with the current overlay composited, so dashboard thumbnails never start the encoder. Port 1988 serves go2rtc HTTP, HLS, and MJPEG.
+
 ## License
 
 MIT

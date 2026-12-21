@@ -1,5 +1,5 @@
 name: "3D Printer Camera Overlay"
-version: "0.3.3"
+version: "0.3.4"
 slug: "printer_overlay"
 description: "3D printer telemetry overlay on a camera stream, served via go2rtc"
 arch:
@@ -20,7 +20,7 @@ ports:
 ports_description:
   1988/tcp: "go2rtc HTTP / HLS / MJPEG"
   8558/tcp: "RTSP"
-  8098/tcp: "Web UI, M3U playlist"
+  8098/tcp: "Web UI, M3U playlist, snapshot"
 options:
   camera_source: "camera.bambu_p1s_camera"
   bed_temp_entity: "sensor.bambu_p1s_bed_temperature"

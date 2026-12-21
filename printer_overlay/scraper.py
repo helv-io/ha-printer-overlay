@@ -929,6 +929,28 @@ def local_host(token):
     return host
 
 
+_internal_host_cache = ""
+
+
+def internal_host(token):
+    """App's internal Docker hostname on the hassio network (e.g. local-printer-overlay)."""
+    global _internal_host_cache
+    if _internal_host_cache:
+        return _internal_host_cache
+    host = ""
+    if token:
+        try:
+            host = (supervisor_get("addons/self/info", token).get("hostname") or "").strip()
+        except Exception:
+            host = ""
+    if not host:
+        # Supervisor sets the container hostname to the App's internal DNS name.
+        host = socket.gethostname().strip()
+    if host:
+        _internal_host_cache = host
+    return host
+
+
 def merge_layout(current, incoming):
     """Apply validated fields from incoming onto current (in place) and return it."""
     if "progress_bar_position" in incoming and "progress_bar_side" not in incoming:
@@ -1021,6 +1043,14 @@ class Handler(BaseHTTPRequestHandler):
             "rtsp": f"rtsp://{host}:8558/{stream_name}",
         }
 
+    def ha_camera_urls(self, layout):
+        host = internal_host(self.token)
+        stream_name = layout.get("stream_name", "printer_overlay")
+        return host, {
+            "rtsp": f"rtsp://{host}:8558/{stream_name}",
+            "snapshot": f"http://{host}:8098/snapshot.jpg",
+        }
+
     def do_GET(self):
         raw_path = self.path
         path, _, query = raw_path.partition("?")
@@ -1081,7 +1111,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/config":
             layout = load_layout()
             host, urls = self.stream_urls(layout)
-            self.send_json(200, {"layout": layout, "stream_host": host, "urls": urls})
+            ihost, ha_urls = self.ha_camera_urls(layout)
+            self.send_json(200, {"layout": layout, "stream_host": host, "urls": urls, "internal_host": ihost, "ha_camera": ha_urls})
             return
 
         if path == "/api/entities":
@@ -1113,6 +1144,36 @@ class Handler(BaseHTTPRequestHandler):
             payload["stream_host"] = host
             payload["urls"] = urls
             self.send_json(200, payload)
+            return
+
+        if path == "/snapshot.jpg":
+            # Lightweight still for Home Assistant camera thumbnails: one JPEG from the source
+            # camera with the current overlay composited. Never starts the ffmpeg encoder.
+            layout = load_layout()
+            try:
+                raw_bytes = fetch_camera_snapshot(layout.get("camera_source", "camera.bambu_p1s_camera"), self.token)
+                base = Image.open(io.BytesIO(raw_bytes))
+                base.load()
+            except Exception as e:
+                self.send_bytes(502, "text/plain; charset=utf-8", f"camera unavailable: {e}\n".encode("utf-8"))
+                return
+            try:
+                base = base.convert("RGBA")
+                with state_lock:
+                    ov_bytes = latest_state["png"]
+                if not ov_bytes and os.path.exists(OVERLAY_PNG_PATH):
+                    with open(OVERLAY_PNG_PATH, "rb") as f:
+                        ov_bytes = f.read()
+                if ov_bytes:
+                    ov = Image.open(io.BytesIO(ov_bytes)).convert("RGBA")
+                    if ov.size != base.size:
+                        ov = ov.resize(base.size, Image.Resampling.LANCZOS)
+                    base = Image.alpha_composite(base, ov)
+                out = io.BytesIO()
+                base.convert("RGB").save(out, format="JPEG", quality=88)
+                self.send_bytes(200, "image/jpeg", out.getvalue())
+            except Exception as e:
+                self.send_bytes(503, "text/plain; charset=utf-8", f"snapshot failed: {e}\n".encode("utf-8"))
             return
 
         if path == "/api/preview.jpg":

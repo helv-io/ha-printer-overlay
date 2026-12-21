@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4
+
+- Lightweight `GET /snapshot.jpg` on port 8098: one camera frame with the overlay composited, without starting the encoder.
+- Web UI section "Add to Home Assistant" with the Generic Camera Stream Source and Still Image URLs on the App's internal hostname.
+- README: expose the overlaid stream as a Home Assistant camera entity.
+
 ## 0.3.3
 
 - Progress bar positions `top` and `bottom` (horizontal); text on that edge moves out of the way.

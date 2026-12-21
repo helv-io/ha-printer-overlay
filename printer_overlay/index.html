@@ -108,6 +108,9 @@
     .item-row { grid-template-columns: 1fr 1fr; }
   }
   .toast { font-size: 12px; color: var(--ok); min-height: 18px; }
+  .ha-url-row { grid-template-columns: 92px 1fr auto; }
+  .steps { margin: 14px 0 0; padding-left: 20px; display: grid; gap: 4px; }
+  .note { margin: 10px 0 0; font-size: 12px; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -285,6 +288,17 @@
   </div>
 
   <div class="card">
+    <h2>Add to Home Assistant</h2>
+    <div class="url-list" id="haUrlList" style="margin-top:0;"></div>
+    <ol class="steps">
+      <li>Go to <strong>Settings → Devices &amp; Services → Add Integration → Generic Camera</strong>.</li>
+      <li>Paste the Still Image and Stream Source URLs. Leave username and password blank; keep RTSP transport on TCP.</li>
+      <li>Submit. Home Assistant's built-in go2rtc serves the stream as WebRTC.</li>
+    </ol>
+    <p class="note">Uses this App's internal container hostname instead of 127.0.0.1, so it stays on Home Assistant's Docker network and keeps working if the host ports are unmapped.</p>
+  </div>
+
+  <div class="card">
     <div class="row-between" style="margin-bottom:12px;">
       <h2 style="margin:0;">Items</h2>
       <button id="addItemBtn" class="sm">Add</button>
@@ -368,6 +382,24 @@ function renderUrls(urls) {
   for (const [label, url] of entries) {
     const row = document.createElement("div");
     row.className = "url-row";
+    row.innerHTML = '<span class="url-label">' + label + '</span><span class="url-val"></span><button class="sm">Copy</button>';
+    row.querySelector(".url-val").textContent = url;
+    row.querySelector("button").addEventListener("click", () => {
+      navigator.clipboard.writeText(url).then(() => setToast("Copied"));
+    });
+    list.appendChild(row);
+  }
+}
+
+function renderHaUrls(ha) {
+  const list = document.getElementById("haUrlList");
+  list.innerHTML = "";
+  if (!ha) return;
+  const entries = [["Stream Source", ha.rtsp], ["Still Image", ha.snapshot]];
+  for (const [label, url] of entries) {
+    if (!url) continue;
+    const row = document.createElement("div");
+    row.className = "url-row ha-url-row";
     row.innerHTML = '<span class="url-label">' + label + '</span><span class="url-val"></span><button class="sm">Copy</button>';
     row.querySelector(".url-val").textContent = url;
     row.querySelector("button").addEventListener("click", () => {
@@ -482,6 +514,7 @@ async function loadAll() {
   layout = cfg.layout;
   populateForm();
   renderUrls(cfg.urls);
+  renderHaUrls(cfg.ha_camera);
   refreshPreviewNow();
 
   if (entRes.ok) {
